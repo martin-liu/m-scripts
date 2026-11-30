@@ -10985,6 +10985,33 @@ test("FEATURE3: a one-shot task fires sendUserMessage once with the task id, the
   h.dispose();
 });
 
+test("a remote job can settle BLOCKED external and resume on its reminder without an immediate continuation", async (t) => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const prompt = "Check the status of build 42; do not resubmit it.";
+  const receipt = h.toolDetails(await schedule(h, { id: "build-42", prompt, delayMs: 60000 }));
+  assert.equal(receipt.status, "scheduled");
+  const marker = assistant("STATUS:BLOCKED external owner=ci build 42 is running; check on reminder build-42");
+  const ctx = h.ctxFor(PARENT_UUID);
+  ctx.sessionManager.buildSessionProjection = () => ({ messages: [marker] });
+  const capture = captureStdout(() => true);
+  t.after(capture.restore);
+  const boundary = boundaryEvent([marker]);
+  const result = handlerFor(h.pi, "agent_before_settle")(boundary, ctx);
+  assert.notEqual(result?.continue, true);
+  assert.deepEqual(boundary.entries, []);
+  h.pi.emit("agent_settled", settleEvent(), ctx);
+  h.advance(59999);
+  assert.deepEqual(h.injected, [], "neither settlement nor idle nudging polls early");
+  h.advance(1);
+  assert.equal(h.injected.length, 1);
+  assert.match(h.injected[0], envelopePrompt("build-42", prompt));
+  h.settle(PARENT_UUID);
+  h.advance(60000);
+  assert.equal(h.injected.length, 1, "the one-shot does not become a polling loop");
+});
+
 test("FEATURE3: an interval task fires, then advances its due time rather than re-firing immediately", async () => {
   const h = feature3Harness();
   h.sessionStart(PARENT_UUID);

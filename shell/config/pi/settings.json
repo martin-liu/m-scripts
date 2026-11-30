@@ -1,7 +1,7 @@
 {
   "defaultProvider": "litellm",
-  "defaultModel": "gpt-6.1-terra",
-  "defaultThinkingLevel": "xhigh",
+  "defaultModel": "DeepSeek-V4.1-Flash",
+  "defaultThinkingLevel": "max",
   "defaultProjectTrust": "ask",
   "enableAnalytics": false,
   "enableInstallTelemetry": false,
@@ -30,7 +30,7 @@
     "reserveTokens": 64000,
     "keepRecentTokens": 40000
   },
-  "lastChangelogVersion": "1.6.1",
+  "lastChangelogVersion": "1.7.0",
   "hideThinkingBlock": true,
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0",

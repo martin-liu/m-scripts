@@ -2,7 +2,7 @@
 
 # Usage: install.sh [--lite]
 # --lite: install only shell essentials, AI coding tools, and theme/look-and-feel
-# (no args): full install including emacs, latex, orbstack, etc.
+# (no args): full install including emacs, latex, kiri, etc.
 
 LITE_MODE=false
 if [[ "$1" == "--lite" ]]; then
@@ -109,9 +109,16 @@ fi
 
 ## additional tools
 brew install \
-     orbstack uv `# envs` \
+     uv `# envs` \
      rustup rust-analyzer just ast-grep tealdeer dust bottom `# rust cli tools` \
      basedpyright cmake hr libvterm graphviz tree-sitter pandoc `# others`
+
+## Kiri (container runtime, replaces OrbStack)
+## Not in Homebrew: install from https://runkiri.com/download, then run `kiri setup --use`
+## to register the docker context and put docker/kiri on PATH.
+if ! command -v kiri >/dev/null 2>&1; then
+    echo "WARN: Kiri not found. Install from https://runkiri.com/download, then run 'kiri setup --use'"
+fi
 
 ## Latex
 brew install --cask basictex

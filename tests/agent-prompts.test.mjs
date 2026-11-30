@@ -437,7 +437,7 @@ const guards = {
     X8: /^Todo IDs are stable and never reused.*Never silently delete\/reopen/,
     X9: /^Reconcile the complete todo list on resume.*one designated Review-action todo stays open/,
     X10: /^Outcome is active\/delivered\/conclusively blocked\/unsuccessful.*Local results never replace Outcome.*Unsuccessful records genuinely exhausted proportionate materially distinct authorized recovery under X18\/X22, not a lifetime Review count, elapsed days, technical impossibility or lack of authorization/,
-    X12: /^Iteration-only feedback needs no snapshot: return owner, inputs, command, exit and observed result inline\. It cannot discharge an acceptance check\..*for acceptance, assessment or reuse, bind revision, product snapshot, execution owner, expected\/actual, PASS\/FAIL\/BLOCKED.*material raw evidence/,
+    X12: /^Iteration-only feedback needs no snapshot: report owner, inputs, command, exit and observed result in the Worker handback or conversation, not in the tracker\. It cannot discharge an acceptance check\..*for acceptance, assessment or reuse, bind revision, product snapshot, execution owner, expected\/actual, PASS\/FAIL\/BLOCKED.*material raw evidence/,
     X14: /^Before ending an active root turn, reread the exact plan.*complete todo list.*automatic resume\. A completed turn, sprint or readiness report does not establish delivered Outcome; unfinished required work or its unresolved dependencies rule out DONE\.$/,
     X16: /^Batch consecutive sprints sharing contract, invariants or validation.*not sprint boundaries.*preserve dispatch\/finding history.*xdev has no hard lifetime delivery-Review cap; R16's ordinary Reviewed allowance does not apply\. Continue while meaningful in-scope progress or viable materially distinct authorized recovery remains\..*record criterion or defect-class improvement, decisive new evidence or a supported next recovery action against the original-outcome anchor.*Cosmetic edits, renamed findings, new snapshots, repeated commands and narrowed goals are not progress\..*A failed causal correction or recurring class requires root-cause analysis and a materially changed repair\/validation mechanism, not an unchanged retry\. Obtain or reuse grouped recovery Planning under I2 when that substantive strategy remains unsettled; then execute through the next coherent boundary without per-edit consultations\. No fresh Review of a usable assessment without required new correction\/evidence; optional advice creates no mandatory cycle\. A confirmed-terminal generation with no usable result may be replaced under X7 on the unchanged eligible candidate; retain history, not a duplicate judgment\.$/,
     X17: /^A last\/only sprint assessment serves final whole-state assessment.*every non-closure todo satisfied/,
@@ -1173,6 +1173,14 @@ test("pi transport preserves exact payload semantics and diagram presentation", 
     assert.ok(s.includes(phrase));
 });
 
+test("Pi books a delayed check for a remote run without a wake, not an immediate CONTINUE", () => {
+  const transport = files.pp.split("## Response transport\n")[1];
+  assert.match(transport, /no automatic wake, call `schedule_task\(\{ id, prompt, delayMs \}\)` now/);
+  assert.match(transport, /`list_tasks` and reuse a matching `scheduled` reminder/);
+  assert.match(transport, /only the remote result remains[^\n]*`BLOCKED external`[^\n]*not CONTINUE/);
+  assert.match(transport, /rearm only if still pending/);
+});
+
 test("a saved next action is recoverable, not a wake or evidence that a writer stopped", () => {
   const transport = flat(files.pp);
   assert.match(transport, /live TUI automatically continues/);
@@ -1218,12 +1226,16 @@ test("xdev maintains one current plan instead of appending iteration history", (
     ["Goal", "Requirements", "Principles", "Environment Details", "Key Learnings", "Todo List", "Latest State"]);
   assert.doesNotMatch(files.plan, /^#{2,4} (?:History|Sprint Records|.*Coverage Log|.*Iteration Log)$/im);
   const update = rule(files.xdev, "X11");
-  assert.match(update, /on each state write, replace superseded facts in place/i);
-  assert.match(update, /no state change means no write/i);
-  assert.match(update, /never write iteration logs, even temporarily/i);
-  assert.match(update, /never copy a transcript or keep a sidecar journal/i);
+  assert.match(update, /current handoff.*update the existing (?:todo|task).*in place/i);
+  assert.match(update, /no durable fact changes, do not write/i);
+  assert.match(update, /new entr(?:y|ies).*new durable fact or required lineage, not another attempt/i);
+  assert.match(update, /never append (?:an? )?(?:iteration|attempt).*even temporarily.*transcript or sidecar journal/i);
+  for (const template of [files.plan, files.sprint]) {
+    const field = template.split("\n").find(line => /^- \*\*(?:Validation|Checks):/.test(line));
+    assert.match(field, /iteration-only feedback belongs in the (?:Worker )?handback or conversation, not (?:here|in the tracker)/i);
+  }
   assert.match(files.xdev, /keep live or uncertain runs, unsettled todos and findings explicit/i);
-  assert.match(update, /on each state write, replace superseded facts in place and compact Key Learnings: merge rules with the same action; remove those that no longer change remaining work/i);
+  assert.match(update, /on each state write.*Key Learnings.*merge.*remove.*no longer change remaining work/i);
   assert.match(files.xdev, /If no such reference exists, keep the required evidence inline where permitted; an inaccessible pointer is not evidence/);
   assert.match(files.xdev, /defer compaction until that reader is reconciled unless it already has the immutable bound copy/);
   assert.match(rule(files.xdev, "X3"), /pre-3\.4 plan, use X2 at the next safe state write; do not rewrite just to resume/);
@@ -1336,12 +1348,14 @@ test("configured Pi reasoning models support their advertised inputs and effort 
   }
 });
 
-test("Pi selects registered Terra for the parent and keeps worker model pins", () => {
+test("Pi defaults the parent to DeepSeek V4.1 Flash and keeps specialist model pins", () => {
   const settings = JSON.parse(read("shell/config/pi/settings.json"));
   const models = JSON.parse(read("shell/config/pi/models.json")).providers.litellm.models;
   assert.equal(settings.defaultProvider, "litellm");
-  assert.equal(settings.defaultModel, "gpt-6.1-terra");
-  assert.equal(settings.defaultThinkingLevel, "xhigh");
+  assert.equal(settings.defaultModel, "DeepSeek-V4.1-Flash");
+  assert.equal(settings.defaultThinkingLevel, "max");
+  const parent = models.find((entry) => entry.id === settings.defaultModel);
+  assert.equal(parent?.thinkingLevelMap[settings.defaultThinkingLevel], "max");
   assert.equal(settings.subagents.disableBuiltins, true);
   for (const [key, model, thinking] of [
     ["planner", "gpt-6.2-astra", "xhigh"], ["po", "gpt-6.2-sol", "xhigh"], ["pw", "DeepSeek-V4.1-Flash", "max"],
