@@ -3,12 +3,9 @@
  * `list_tasks` tools, their persisted snapshot format, and the pure cursor
  * arithmetic that decides when an armed reminder is due.
  *
- * This is a SEPARATE FEATURE from the settle-boundary supervisor that also lives
- * in this extension directory. It was extracted from `session-supervisor.ts`
- * (formerly lines ~110-675) as a PURE MOVE: no behavior changed. The only
- * coupling back to the supervisor is that its tools are registered by
- * `registerSessionSupervisor` and its snapshots are written to a per-session
- * directory derived here.
+ * Generic reminders are session-local. An explicitly selected one-shot may also
+ * own a request's next wake. The supervisor binds that selection to the live
+ * request and turn; this module validates and renders the scheduler data.
  *
  * Everything in this module is deliberately STATELESS and dependency-free apart
  * from the identity leaf, so the interval arithmetic and the strict snapshot
@@ -67,11 +64,15 @@ export interface ScheduledTask {
   /** Due cursor for the current occurrence. */
   nextRunAtMs: number;
   intervalMs?: number;
+  /** Only this request may automatically wake for its detached result. */
+  wakeRequest?: string;
   /**
    * Presence means this occurrence has been durably claimed. It is permanently
    * ineligible for another automatic submission.
    */
   occurrenceId?: string;
+  /** Native custom-message claims require a native receipt, never a user's pasted copy. */
+  nativeClaim?: true;
 }
 
 /**
@@ -196,14 +197,14 @@ export function exactIntervalCursor(intervalMs: number, fromMs: number, nowMs: n
  * `maxLength` counts code units.
  */
 export function parseTaskToolParams(params: unknown):
-  | { id: string; prompt: string; delayMs: number; intervalMs?: number }
+  | { id: string; prompt: string; delayMs: number; intervalMs?: number; waitForResult?: boolean }
   | { error: "invalid_arguments" | "prompt_too_large"; message: string } {
   if (params === null || typeof params !== "object" || Array.isArray(params)) {
     return { error: "invalid_arguments", message: "arguments must be an object" };
   }
-  const candidate = params as { id?: unknown; prompt?: unknown; delayMs?: unknown; intervalMs?: unknown };
+  const candidate = params as { id?: unknown; prompt?: unknown; delayMs?: unknown; intervalMs?: unknown; waitForResult?: unknown };
   for (const key of Object.keys(candidate)) {
-    if (key !== "id" && key !== "prompt" && key !== "delayMs" && key !== "intervalMs") {
+    if (key !== "id" && key !== "prompt" && key !== "delayMs" && key !== "intervalMs" && key !== "waitForResult") {
       return { error: "invalid_arguments", message: `unknown argument ${JSON.stringify(key)}` };
     }
   }
@@ -226,7 +227,7 @@ export function parseTaskToolParams(params: unknown):
   ) {
     return { error: "invalid_arguments", message: "delayMs must be a nonnegative safe integer" };
   }
-  const result: { id: string; prompt: string; delayMs: number; intervalMs?: number } = {
+  const result: { id: string; prompt: string; delayMs: number; intervalMs?: number; waitForResult?: boolean } = {
     id: candidate.id,
     prompt: candidate.prompt,
     delayMs: candidate.delayMs,
@@ -240,6 +241,12 @@ export function parseTaskToolParams(params: unknown):
       return { error: "invalid_arguments", message: "intervalMs must be a positive safe integer when present" };
     }
     result.intervalMs = candidate.intervalMs;
+  }
+  if (candidate.waitForResult !== undefined) {
+    if (typeof candidate.waitForResult !== "boolean" || (candidate.waitForResult && result.intervalMs !== undefined)) {
+      return { error: "invalid_arguments", message: "waitForResult must be boolean and can select only a one-shot check" };
+    }
+    result.waitForResult = candidate.waitForResult;
   }
   return result;
 }
@@ -274,7 +281,7 @@ export function validateStoredTask(entry: unknown): ScheduledTask | null {
   if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return null;
   const candidate = entry as Record<string, unknown>;
   for (const key of Object.keys(candidate)) {
-    if (key !== "id" && key !== "prompt" && key !== "nextRunAtMs" && key !== "intervalMs" && key !== "occurrenceId") {
+    if (key !== "id" && key !== "prompt" && key !== "nextRunAtMs" && key !== "intervalMs" && key !== "occurrenceId" && key !== "wakeRequest" && key !== "nativeClaim") {
       return null;
     }
   }
@@ -303,9 +310,18 @@ export function validateStoredTask(entry: unknown): ScheduledTask | null {
     }
     task.intervalMs = candidate.intervalMs;
   }
+  if (candidate.wakeRequest !== undefined) {
+    if (task.intervalMs !== undefined || typeof candidate.wakeRequest !== "string" ||
+        !/^ln-[a-z0-9-]{1,64}:\d{1,16}$/.test(candidate.wakeRequest)) return null;
+    task.wakeRequest = candidate.wakeRequest;
+  }
   if (candidate.occurrenceId !== undefined) {
     if (typeof candidate.occurrenceId !== "string" || !OCCURRENCE_ID_PATTERN.test(candidate.occurrenceId)) return null;
     task.occurrenceId = candidate.occurrenceId;
+  }
+  if (candidate.nativeClaim !== undefined) {
+    if (!task.occurrenceId || candidate.nativeClaim !== true) return null;
+    task.nativeClaim = true;
   }
   return task;
 }
@@ -436,7 +452,7 @@ export function mintOccurrenceId(): string {
  *
  * There is no `node_modules` in this repository, so a TypeBox import is
  * impossible. Each node instead carries TypeBox's runtime KIND metadata via
- * `Symbol.for("TypeBox.Kind")` (`Object`/`String`/`Integer`), which is what a
+ * `Symbol.for("TypeBox.Kind")` (`Object`/`String`/`Integer`/`Boolean`), which is what a
  * TypeBox-based host argument validator reads to recognize a schema. No runtime
  * package import is introduced.
  */
@@ -478,6 +494,10 @@ export const SCHEDULE_TASK_SCHEMA = kinded("Object", {
       maximum: 9007199254740991,
       description: "Optional cadence. Missed slots are coalesced, never replayed.",
     }),
+    waitForResult: kinded("Boolean", {
+      type: "boolean",
+      description: "Select a one-shot check as the next wake for this request only when no other work is ready. The same id and exact prompt reuse an unclaimed one-shot without moving its due time.",
+    }),
   },
 });
 
@@ -506,7 +526,7 @@ export const LIST_TASKS_SCHEMA = kinded("Object", {
 
 /** Model-facing description of `schedule_task`, verbatim per the contract. */
 export const SCHEDULE_TASK_DESCRIPTION =
-  "Create a reminder in the current Pi session. When due, its text is sent to the model to continue applicable work within the session's existing user request and authorization; the reminder grants no new authorization and does not guarantee execution or completion. At most one automatic submission is made per occurrence; unconfirmed delivery pauses that reminder and is never retried automatically. The id must be unused. Use list_tasks and cancel_task to inspect or cancel an existing reminder. Closing or switching sessions pauses timers.";
+  "Create a reminder in the current Pi session. When due, its text is sent to the model to continue applicable work within the session's existing user request and authorization; the reminder grants no new authorization and does not guarantee execution or completion. At most one automatic submission is made per occurrence; unconfirmed delivery pauses that reminder and is never retried automatically. Use an unused id, except to reuse a matching one-shot with waitForResult. Use list_tasks and cancel_task to inspect or cancel an existing reminder. Closing or switching sessions pauses timers.";
 
 /** Model-facing description of `cancel_task`, verbatim per the contract. */
 export const CANCEL_TASK_DESCRIPTION =
@@ -514,7 +534,7 @@ export const CANCEL_TASK_DESCRIPTION =
 
 /** Model-facing description of `list_tasks`, verbatim per the contract. */
 export const LIST_TASKS_DESCRIPTION =
-  "List reminders stored for the current Pi session, including due times and derived status. delivery_unconfirmed means the occurrence has been claimed and will not be submitted automatically again; it is not proof that delivery failed. This tool does not retry, resume, confirm, cancel, or change reminders.";
+  "List reminders stored for the current Pi session, including due times and derived status. paused means the check is not armed for the current request; explicitly reselect it only if still relevant. delivery_unconfirmed means the occurrence has been claimed and will not be submitted automatically again; it is not proof that delivery failed. This tool does not retry, resume, confirm, cancel, or change reminders.";
 
 /** One task as returned to the model: no optional field is ever `null`. */
 export interface TaskView {

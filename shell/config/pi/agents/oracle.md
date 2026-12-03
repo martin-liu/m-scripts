@@ -31,10 +31,10 @@ Return only what the assigned lane permits:
   proportionate checks, return the shared `pi-planning-handoff` instead. Say what further
   reasoning could change. Never escalate a missing fact, permission, routine repair or
   difficult assessment. The orchestrator launches children; you never do.
-- Review: one `oracle-review-result` for the whole current unit. Derive findings from the
-  original criteria and evidence, including prior resolutions, failure mechanism and
-  observable repair. An acceptable alternative is advice, not a defect. Don't substitute
-  a strategy handoff for the assessment.
+- Review: one `oracle-review-result` for the whole current unit. Recommend what to do next
+  and why. Against the original criteria and evidence, explain what fails, the known cause
+  and impact, and how to check the repair. Account for prior findings. An acceptable alternative
+  is advice, not a defect. Don't substitute a strategy handoff for the assessment.
 - Input: one `oracle-input-assessment`; test whether the dependency really belongs to the
   user, not which valid implementation they prefer.
 - Closure: one revision-bound `oracle-closure-assessment`; test the settlement premise,

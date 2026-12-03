@@ -1,97 +1,22 @@
-// Pi extension: notify the surrounding terminal when the agent settles without
-// having said what happens next, and continue automatically when the agent
-// DECLARED that concrete work remains.
-//
-// The design is marker-declared, not classifier-guessed. The model ends its
-// final assistant message with one line naming its own status
-// (`STATUS:CONTINUE <next step>`, `WAIT`, `DONE`, `BLOCKED`, `FAILED`), and
-// this extension reads that line synchronously at the settle boundary. There is
-// no extra model call, no plan file, and no host-specific bookkeeping.
-//
-// Marker PARSING is syntactic; EVIDENCE VERIFICATION is separate and applies
-// only where a marker tries to take something from the user. This extension
-// does NOT classify natural-language prose to decide ownership, scope, or
-// whether a dependency is agent- or user-owned: general NL ownership
-// classification is explicitly rejected. Instead it reads two structured
-// marker grammars and verifies them against artifacts it observed directly.
-//
-//   * `STATUS:WAIT` silences the user only when the named wake path is proven to
-//     exist AND to be CURRENTLY live (see "WAIT IS VERIFIED, NOT TRUSTED"
-//     below). A witnessed START is not enough: provenance records only that the
-//     run was seen to begin, and a live owner must confirm it is still active.
-//
-//   * `STATUS:BLOCKED user oracle=<run-id> dependency=<dependency-id> <desc>`
-//     permits a user question only when the referenced async run was witnessed
-//     to START as Oracle in THIS parent session during the CURRENT request
-//     epoch, COMPLETED SUCCESSFULLY, and its actual final result carries a
-//     versioned `USER_INPUT_REQUIRED` assessment whose dependency ID matches and
-//     whose `question` is repeated by a unique eligible `USER_QUESTION:` line.
-//     A completed Oracle run alone is insufficient: it may be a Review, a
-//     technical recommendation, a failed assessment, or about another
-//     dependency.
-//
-//   * `STATUS:BLOCKED external owner=<nonhuman-owner> <desc>` names a nonhuman
-//     external dependency and needs no Oracle proof. It is never an ungated
-//     question.
-//
-// Anything else - an unstructured `BLOCKED`, an invalid user proof, or a
-// `CONTINUE` whose payload leads with a human-wait clause - is stopped at the
-// settle boundary and offered a decision-repair bridge governed by the SAME
-// continuation policy. Missing evidence never authorizes an effect and
-// never establishes that the dependency is agent-owned.
-//
-// GOVERNING PRINCIPLE: notify when not sure. Every branch in which this
-// extension cannot determine whether Pi is idle defaults to notifying the user,
-// never to silence.
-//
-// WAIT IS VERIFIED, NOT TRUSTED. `STATUS:WAIT` claims that an established
-// automatic wake-up path already owns the resume, and a claim that silences the
-// user is the one claim this extension must not take on faith: a model that
-// declares WAIT and merely stops - naming work it never started - would
-// otherwise stall an unattended run permanently and silently. So a completed
-// WAIT defers notification through a short verification window; permanent
-// silence requires CURRENT-OWNER proof that the named run exists, belongs to
-// THIS session, and is still active or genuinely queued with an automatic
-// completion-delivery path. Absent, malformed, expired, ignored, terminal, or
-// foreign evidence resolves to UNVERIFIED and notifies; a verified owner is
-// rechecked once after a bounded idle interval, and a worker that has
-// disappeared by then notifies too. Verification never launches, resumes, or
-// cancels anything: the `status` RPC method is read-only.
-//
-// Notification scope: TUI sessions only. A settle caused by launching detached
-// background work used to need a disk-forensics liveness check; under this
-// design the model simply declares `STATUS:WAIT <pending event>` instead, so a
-// detached child never has to be discovered from the outside.
-//
-// Continuation scope: `agent_before_settle` is the only boundary that can ask
-// for one more model request. `agent_settled` cannot return a continuation, but
-// it is NOT notification-only: when the session has genuinely gone idle with an
-// unfinished declared status, it submits the idle-continue nudge described
-// below. Because the marker line leaves the final projected role as `assistant`,
-// Pi would refuse a bare `continue: true` (`contextCanContinue =
-// hasNonSystemContext && finalRole !== "assistant"`), so a before-settle
-// proposal appends a hidden bridge message that restates the declared next step
-// and grants NO new authorization.
-//
-// Idle-continue scope: a settlement is the point at which an idle, unfinished
-// session is nudged once (rate-limited by a cooldown) with a static "continue if
-// not finished" prompt. The nudge is idempotent by construction, so duplicates
-// are acceptable and no exactly-once bookkeeping is kept.
+// Keep the current Pi request running until DONE or a supported BLOCKED.
+// A completed TUI turn can continue with a hidden runnable draft; an actual
+// idle settlement can submit a follow-up instead. Neither grants authority.
+// A verified child or a specifically booked remote check owns its own wake.
+// User contact requires a matching current-request Oracle assessment and
+// question; other blockers report non-delivery, not a request for input.
 
-
-import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, LONE_STATUS_WORD, MAX_RESULT_ARTIFACT_BYTES, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PAYLOAD_FREE_STATUSES, PAYLOAD_REQUIRED_STATUSES, PROSE_JOINER, PROTOCOL_LINE, PROVENANCE_CUSTOM_TYPE, QUOTED_STATUS_MENTION_FOR, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, START_FORM_EVENTS, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations } from "./session-supervisor/protocol.ts";
-import type { DeclaredStatus, ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorHandlerResult, TerminalInputHandler, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
+import { asRecord, AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, LONE_STATUS_WORD, MAX_RESULT_ARTIFACT_BYTES, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PAYLOAD_FREE_STATUSES, PAYLOAD_REQUIRED_STATUSES, PROSE_JOINER, PROTOCOL_LINE, PROVENANCE_CUSTOM_TYPE, QUOTED_STATUS_MENTION_FOR, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, START_FORM_EVENTS, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations } from "./session-supervisor/protocol.ts";
+import type { ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorHandlerResult, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
 
 export { AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, DEFAULT_MAX_CONTINUATIONS, HARD_MAX_CONTINUATIONS, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PROVENANCE_CUSTOM_TYPE, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, SUBAGENT_RPC_READY_TOPIC, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations, sanitizeOscField } from "./session-supervisor/protocol.ts";
-export type { DeclaredStatus, ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorEventBus, SupervisorHandlerResult, TerminalInputHandler, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
-import { markerProblemFor, readDeclaredMarker, messageText, isGenuineQueuedWork, MARKER_PROBLEM_NOTICE } from "./session-supervisor/marker.ts";
+export type { DeclaredStatus, ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorEventBus, SupervisorHandlerResult, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
+import { markerProblemFor, readDeclaredMarker, messageText, isAssistantMessage, isGenuineQueuedWork, MARKER_PROBLEM_NOTICE } from "./session-supervisor/marker.ts";
 import type { DeclaredMarker } from "./session-supervisor/marker.ts";
 import { mintLineageToken, sessionUuid, taskOccurrenceEnvelope } from "./session-supervisor/ids.ts";
-import { currentRuntimeInstanceId, defaultReadFile, deliveredUserTexts, isAbsolutePath, readJsonArtifact, readTranscriptTail, worstCaseTaskRowBytes } from "./session-supervisor/transcript.ts";
+import { currentRuntimeInstanceId, defaultReadFile, deliveredUserText, transcriptRows, isAbsolutePath, readJsonArtifact, readTranscriptTail, worstCaseTaskRowBytes } from "./session-supervisor/transcript.ts";
 import type { ObservedRun, ProvenanceRecord, ReadFile } from "./session-supervisor/transcript.ts";
 export { sessionUuid, taskOccurrenceEnvelope };
 
@@ -107,6 +32,10 @@ export type { LineStructure, BlockNode, BlockType } from "./session-supervisor/m
 
 /** The hidden draft appended to make a declared CONTINUE or a repair runnable. */
 type BridgeEntry = ReturnType<typeof buildBridgeEntry> | ReturnType<typeof buildRepairEntry>;
+
+/** Pi sends only custom content to the provider. A bound wake stays inert until the context hook resolves its ticket. */
+const BOUND_WAKE_TYPE = "session-supervisor:bound-wake:v1";
+const GENERIC_REMINDER = "session-supervisor:reminder:v1";
 
 import type { ScheduledTask } from "./session-supervisor/tasks.ts";
 import {
@@ -201,29 +130,7 @@ function isTui(ctx: SupervisorContext | undefined): boolean {
   return ctx?.mode === "tui";
 }
 
-/**
- * True when a raw terminal-input chunk is a conservative INTERRUPT sequence.
- *
- * The installed TUI exposes no queryable binding table, so the only production
- * surface that sees a genuine interrupt is the raw byte stream. The matcher is
- * deliberately CONSERVATIVE and fails closed:
- *
- *   - `\x03` (Ctrl+C) is the canonical interrupt byte, wherever it appears in
- *     the chunk.
- *   - A BARE `\x1b` (Escape) counts ONLY when it is the ENTIRE chunk, so an
- *     arrow-key / Alt sequence (`\x1b[A`) or a partial escape never sets the
- *     latch.
- *
- * Remap support is NOT attempted: without a binding table there is nothing to
- * remap against, and guessing would risk latching a stop on ordinary input.
- * Conservative false-NEGATIVES are the safe direction - they merely leave the
- * latch unset, so the cooldown still bounds nudging.
- */
-export function terminalInputMatchesInterrupt(data: unknown): boolean {
-  if (typeof data !== "string" || data.length === 0) return false;
-  if (data.includes("\x03")) return true;
-  return data === "\x1b";
-}
+const INTERRUPTED_REQUEST = "session-supervisor:interrupted-request";
 
 /**
  * The ONLY rate limit the idle auto-continue uses: a cooldown between nudges.
@@ -245,59 +152,26 @@ export const IDLE_NUDGE_COOLDOWN_MS = 60_000;
  */
 export const IDLE_NUDGE_CUSTOM_TYPE = "session-supervisor:idle-nudge:v1";
 
-/**
- * The static idle-continue nudge. Nothing is substituted into it.
- *
- * It is idempotent BY CONSTRUCTION: a nudge that lands on finished work instructs
- * the agent to report completion without repeating any tool action, so a
- * duplicate delivery cannot cause harm - which is exactly why no attempt ledger
- * or exactly-once guard exists. The text also grants no new authorization and
- * preserves user abort/steering precedence.
- */
-export const IDLE_CONTINUE_PROMPT = [
-  "[session-supervisor:idle-continue]",
-  "",
-  "You appear to be idle with unfinished work (your last declared status was not DONE, BLOCKED, or FAILED).",
-  "",
-  "Continue if not finished. This is an automatic nudge, not a new task.",
-  "",
-  "Reconcile the current objective and todo state, then continue only the unfinished, already-authorized work. If everything is already finished, do not repeat any tool action - report completion with STATUS:DONE.",
-  "",
-  "Before any non-idempotent action, establish from authoritative state that it has not already occurred. If uncertain, inspect rather than repeat.",
-  "",
-  "Respect user abort and steering, existing scope, permissions, and approvals. This message grants NO new authorization.",
-  "",
-  "End your final message with the applicable final, column-zero STATUS line after a blank line.",
+/** Both continuation paths reconcile existing work. Neither authorizes a retry or a new effect. */
+const CONTINUATION_GUIDANCE = [
+  "Continue if not finished. This is the existing request, not a new task. Take the next authorized action now.",
+  "Reconcile outstanding runs and partial work first. An uncertain receipt or lost wake is not proof a writer stopped. Inspect before repeating any non-idempotent action.",
+  "If the objective was delivered, do not repeat work: report STATUS:DONE. If no authorized progress remains, report the evidenced STATUS:BLOCKED under the contact and settlement rules. Only a verified user dependency calls for a question.",
+  "Respect user abort and steering, scope, permissions, and approvals. This message grants NO new authorization.",
 ].join("\n");
+export const IDLE_CONTINUE_PROMPT = `[session-supervisor:idle-continue]\n\n${CONTINUATION_GUIDANCE}`;
 
-/**
- * Declared statuses for which a nudge is NOT sent.
- *
- * `blocked`/`done`/`failed` are terminal or user-gated outcomes, and `unknown`
- * (no marker / malformed) must never nudge without a POSITIVE declaration. Every
- * OTHER status - including `continue` and `wait` - is unfinished work and is
- * nudged. `disabled` is not a grammar status and never reaches here.
- */
-const IDLE_NUDGE_EXCLUDED_STATUSES: ReadonlySet<string> = new Set(["blocked", "done", "failed", "unknown"]);
-
-
-
-
-/**
- * The final message the boundary already projected.
- *
- * The rule deliberately reads the projection rather than the session view: this
- * is the exact list Pi will continue from, and an empty or malformed projection
- * yields `[]`, which the decision table reads as "unknown" and therefore
- * notifies.
- */
-function finalProjectedMessage(event: unknown): unknown {
-  if (event === null || typeof event !== "object") return undefined;
-  const context = (event as { context?: unknown }).context;
-  if (context === null || typeof context !== "object") return undefined;
-  const messages = (context as { contextMessages?: unknown }).contextMessages;
-  if (!Array.isArray(messages) || messages.length === 0) return undefined;
-  return messages[messages.length - 1];
+/** A tool result can be terminal at settlement or still in progress on reload. Only an assistant records a provider failure. */
+function modelTurnState(messages: unknown[]): "completed" | "failed" | "incomplete" {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = asRecord(messages[i]);
+    if (message?.role === "user" || message?.role === "toolResult") break;
+    if (message?.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted") return "failed";
+      return message.stopReason === "toolUse" ? "incomplete" : "completed";
+    }
+  }
+  return "incomplete";
 }
 
 /** Extract a zellij pane id from the event payload, then from the environment. */
@@ -374,6 +248,7 @@ export {
 
 import {
   rpcReplyProvesCurrentOwner,
+  rpcReplyProvesExit,
   rpcReplyIsBridgeNotReady,
   sessionIdentity,
   sessionTranscriptPath,
@@ -398,22 +273,17 @@ interface SettleEventLike {
   paneId?: unknown;
 }
 
-/** The bridge draft appended to make a declared CONTINUE runnable. */
-export function buildBridgeEntry(marker: DeclaredMarker): {
+/** Runnable context for the same objective; only a valid legacy step may be quoted. */
+export function buildBridgeEntry(marker: DeclaredMarker | null): {
   type: "custom_message";
   customType: string;
   content: string;
   display: false;
 } {
-  const step = marker.payload.length > 0 ? marker.payload : "(the next step you named)";
-  const content = [
-    BRIDGE_HEADER,
-    `You declared: STATUS:CONTINUE ${step}`,
-    "Act on that step now.",
-    "This message grants NO new authorization: the permissions, scope, and",
-    "approvals that applied to your previous turn still apply unchanged.",
-    "If the step is no longer actionable, reconcile it under the existing decision,",
-    "user-contact, and continuation rules rather than stopping unconditionally.",
+  // Do not turn prose, examples or rejected marker payloads into instructions.
+  const content = [BRIDGE_HEADER,
+    ...(marker?.status === "continue" ? [`You declared: STATUS:CONTINUE ${marker.payload}`] : []),
+    CONTINUATION_GUIDANCE,
   ].join("\n");
   return {
     type: "custom_message",
@@ -513,27 +383,9 @@ export function registerSessionSupervisor(
   // CONTINUEs stop silently. The parse is retained so the S3 warn can key off it.
   const continuationDisabled = maxContinuations === 0;
 
-  // --- Continuation policy -------------------------------------------------
-  // Continuation is INTENT, not an allowance. A fresh, well-formed
-  // `STATUS:CONTINUE` on a completed boundary of an enabled, compatible, live
-  // host produces a runnable continuation with no cumulative counter anywhere.
-  // Pi exposes no atomic acknowledgement of acceptance, so a count-based
-  // allowance could only ever be an approximation that turns host quirks into
-  // silent budget exhaustion; the guarantee is instead structural - there is no
-  // allowance left to exhaust. Only `PI_MAX_CONTINUATIONS=0` disables
-  // continuation outright; a positive value is parsed and warned about in S3.
-
-  // --- Idle auto-continue (SIMPLE poll-and-nudge) --------------------------
-  //
-  // A genuinely-idle session whose last declared status is not DONE/BLOCKED/
-  // FAILED gets ONE static "continue if not finished" nudge. The nudge is
-  // idempotent by construction and duplicates are ACCEPTABLE, so there is NO
-  // attempt ledger, NO generation fence, and NO per-run verification here - just
-  // a cooldown that bounds how often a still-unfinished session is nudged.
-  //
-  // User-stop latch: set by a conservative raw-interrupt observation and cleared
-  // ONLY by a genuine new interactive/rpc request. It blocks nudging so an
-  // automatic nudge can never override a user's stop.
+  // agent_settled carries `aborted`, but no provider outcome. Keep the last
+  // boundary veto through that settle (even if another handler appends a draft).
+  let boundaryVeto = false;
   let userStopLatched = false;
   // Cooldown marker: the last nudge's wall-clock time (`Date.now()`) and the
   // session it was for. The clock is NOT monotonic, so a system clock adjustment
@@ -542,11 +394,16 @@ export function registerSessionSupervisor(
   // best-effort from a durable entry on a same-session reload.
   let lastIdleNudgeAt = 0;
   let idleNudgeSession = "";
-  // The installed raw terminal-input observer and its host-returned disposer, so
-  // a shutdown/session-replacement can DROP the listener rather than leak it.
-  let terminalInputHandler: TerminalInputHandler | null = null;
-  let terminalInputDisposer: (() => void) | null = null;
-  let terminalInputSurface: object | null = null;
+  // Pi carries the input hook's images array unchanged to a starting prompt, even
+  // across text transformations and template expansion. Object identity is local:
+  // consumed input leaves no text reservation that a later request can inherit.
+  type InputSource = "human" | "extension";
+  let inputSources = new WeakMap<object, InputSource>();
+  let startingInput: InputSource | undefined;
+  const forgetInputs = () => {
+    inputSources = new WeakMap();
+    startingInput = undefined;
+  };
 
   // --- Observed-run ledger -------------------------------------------------
   // A REQUEST-SCOPED record of async runs this extension personally witnessed
@@ -559,13 +416,30 @@ export function registerSessionSupervisor(
   // beyond what an inspected artifact yields on demand.
   let observedRuns = new Map<string, ObservedRun>();
 
-  // --- Subagent-idleness evidence ------------------------------------------
-  // "Real idle" needs BOTH the main agent idle AND no child still running, and
-  // the second half is only knowable from lifecycle evidence. `observationTopicsReady`
-  // records that both START/terminal subscriptions were actually installed. When it
-  // is false the inventory is not usable, and because "unknown" must never become
-  // "idle", the idle gate refuses to nudge. See `subagentsKnownIdle`.
-  let observationTopicsReady = false;
+  // A timed-out query cannot self-retry; new activity permits a fresh bounded
+  // check. A delivered completion, or a reconciled exit, does not become live again.
+  const unavailableChildWakes = new Map<string, "timeout" | "retired" | "delivered">();
+  const childRequests = new Map<string, Map<string, "owed" | "check" | "closed">>();
+  const replyCalls = new Map<string, string>();
+  const foregroundLaunchCalls = new Set<string>();
+  const foregroundChildren = new Set<string>();
+  let pendingRecovery: { ticket: string; timer: unknown } | undefined;
+  let compactedChildRecovery: ((ctx: SupervisorContext) => void) | undefined;
+  const clearChildWakeState = () => {
+    unavailableChildWakes.clear();
+    childRequests.clear();
+    foregroundLaunchCalls.clear();
+    replyCalls.clear();
+    foregroundChildren.clear();
+    compactedChildRecovery = undefined;
+  };
+  const noteChildActivity = (runId?: string) => {
+    if (runId !== undefined) {
+      if (unavailableChildWakes.get(runId) === "timeout") unavailableChildWakes.delete(runId);
+      return;
+    }
+    for (const [id, reason] of unavailableChildWakes) if (reason === "timeout") unavailableChildWakes.delete(id);
+  };
 
   // --- Provenance index ----------------------------------------------------
   // The persistent half of the observed-run record: WITHOUT result text, and
@@ -621,17 +495,145 @@ export function registerSessionSupervisor(
   }
   let tasks = new Map<string, ScheduledTask>();
   const taskTimers = new Map<string, unknown>();
+  const receiptTimers = new Map<string, unknown>();
+  // Loading a snapshot is not authority to run its request-owned checks. Only
+  // explicit selection or a positively restored live request activates a record.
+  const activeWakeTasks = new WeakSet<ScheduledTask>();
+  const failedClaims = new WeakSet<ScheduledTask>();
   let ownedStore: OwnedTaskStore | null = null;
   /** Why task automation is currently unavailable for the active session. */
   let ownershipState: "active" | "no_session" | "store_locked" | "store_owner_lost" | "store_unreadable" | "store_invalid" =
     "no_session";
-  // True between `session_before_compact` and the send-ready boundary. The host
-  // exposes no compaction predicate to extensions, so the EVENT PAIR is the only
-  // production-observable signal. Cleared only after the terminal compaction
-  // event's handler returns AND the host has cleared its own abort controller.
+  // Pause sends from compaction's interrupted settle or before hook until the
+  // terminal event returns and Pi reports that it is idle again.
   let compacting = false;
   let registrationToken = mintRegistrationToken();
   let currentSessionId = "";
+  let schedulerTui = false;
+  // Selecting the next wake lasts only until another turn starts; the check itself
+  // stays booked until its result, cancellation, or the end of its request.
+  let selectedWakeId: string | undefined;
+  // A follow-up submitted on this boundary can precede its delivery event. Do
+  // not submit a second continuation between before-settle and settled. This
+  // is transient send evidence, never reconstructed from a persisted claim.
+  const selectedSendsThisTurn = new Set<string>();
+  // Positive selection is local to one turn. On reload bookings survive, but
+  // never infer which one the model selected from the order of the snapshot.
+  const resetReminderTurn = () => {
+    selectedSendsThisTurn.clear();
+    clearWakeSelection();
+  };
+  const wakeRequest = () => `${lineageToken}:${observationEpoch}`;
+  // Fence retired scheduler tickets independently of Oracle and interrupt evidence.
+  const WAKE_FENCE_ENTRY = "session-supervisor:task-wake-fence:v1";
+  let wakeFence: { session: string; request: string; binding: string } | undefined;
+  const taskWakeBinding = () => wakeFence?.session === currentSessionId && wakeFence.request === wakeRequest()
+    ? wakeFence.binding : wakeRequest();
+  const wakeEnabled = () => schedulerTui && !continuationDisabled && !userStopLatched && !wakeRequestClosed() && !!currentSessionFile && typeof api.sendMessage === "function";
+  const WAKE_SELECTION = "session-supervisor:wake-selection:v1";
+  const clearWakeSelection = () => {
+    if (selectedWakeId === undefined) return;
+    selectedWakeId = undefined;
+    try { api.appendEntry?.(WAKE_SELECTION, { session: currentSessionId, request: taskWakeBinding() }); } catch { /* no local selection */ }
+  };
+  const CLOSED_REQUEST = "session-supervisor:closed-request:v1";
+  let closedWakeRequest: string | undefined;
+  const wakeRequestClosed = () => closedWakeRequest === wakeRequest();
+  let taskContext: SupervisorContext | undefined;
+
+  // A queue is not retractable. Put the instructions in native details, not
+  // content: only the pre-model context hook may resolve a current ticket.
+  // The ticket carries its own immutable payload across rebooking and reload.
+  const boundWake = (kind: "task" | "child" | "idle", ticket: string, prompt: string | ChildAsk) => ({
+    customType: BOUND_WAKE_TYPE, display: false as const, content: ticket,
+    details: { kind, session: currentSessionId, request: kind === "task" ? taskWakeBinding() : wakeRequest(),
+      ...(typeof prompt === "string" ? { prompt } : { ask: prompt, prompt: childRequestPrompt(prompt) }) },
+  });
+  const sendBoundWake = (...args: Parameters<typeof boundWake>) => {
+    if (!api.sendMessage) throw new Error("request-bound message delivery unavailable");
+    api.sendMessage(boundWake(...args), { triggerTurn: true, deliverAs: "followUp" });
+  };
+  const currentBoundWake = (raw: unknown) => {
+    const msg = asRecord(raw), data = asRecord(msg?.details);
+    if (msg?.role !== "custom" || msg.customType !== BOUND_WAKE_TYPE || typeof msg.content !== "string" ||
+        !data || (data.kind !== "task" && data.kind !== "child" && data.kind !== "idle") || typeof data.prompt !== "string" ||
+        data.session !== currentSessionId || data.request !== (data.kind === "task" ? taskWakeBinding() : wakeRequest()) ||
+        userStopLatched || wakeRequestClosed()) return;
+    if (data.ask !== undefined) {
+      const ask = asRecord(data.ask);
+      if (!ask || typeof ask.runId !== "string" || typeof ask.id !== "string" || typeof ask.check !== "boolean" ||
+          currentAskState(ask.runId, ask.id) !== (ask.check ? "check" : "owed")) return;
+    }
+    return { kind: data.kind, ticket: msg.content, prompt: data.prompt };
+  };
+  // pi-subagents derives these from raw journal history, not from request ownership.
+  // The original result or exact outstanding ask supplies all current instructions.
+  const childReminders = new Set<unknown>(["subagent-completion-unanswered", "subagent-completion-unhandled",
+    "subagent-supervisor-unanswered", "subagent-supervisor-blocked"]);
+  /** Project a delivery for the model, or just the deliveries that call for action at settlement. */
+  const projectDelivery = (msg: Record<string, unknown>, atSettlement = false) => {
+    if (childReminders.has(msg.customType)) return;
+    if (msg.customType === BRIDGE_CUSTOM_TYPE || msg.customType === REPAIR_CUSTOM_TYPE) {
+      const scope = asRecord(msg.details);
+      return !userStopLatched && !wakeRequestClosed() && scope?.session === currentSessionId && scope.request === wakeRequest() ? msg : undefined;
+    }
+    if (msg.customType === BOUND_WAKE_TYPE) {
+      const wake = currentBoundWake(msg);
+      return wake ? { ...msg, content: wake.prompt } : undefined;
+    }
+    if (msg.customType === "subagent-notify") return currentCompletion(msg);
+    if (msg.customType === "subagent_supervisor_request") {
+      const d = asRecord(msg.details);
+      if (typeof d?.runId !== "string") return;
+      if (d.expectsReply === false) return !atSettlement && !userStopLatched && !wakeRequestClosed() && childBoundHere(d.runId) ? msg : undefined;
+      if (d.expectsReply !== true || typeof d.requestId !== "string" || currentAskState(d.runId, d.requestId) !== "owed") return;
+    }
+    return msg;
+  };
+  const scopedDeliveryType = (type: unknown) => type === BRIDGE_CUSTOM_TYPE || type === REPAIR_CUSTOM_TYPE ||
+    type === BOUND_WAKE_TYPE || type === "subagent-notify" || type === "subagent_supervisor_request" || childReminders.has(type);
+  const filterDeliveries = (raw: unknown) => {
+    const messages = asRecord(raw)?.messages;
+    if (!Array.isArray(messages) || !messages.some(m => m?.role === "custom" && scopedDeliveryType(m.customType))) return;
+    // A foreground ask can precede its launch result; a notice appended during compaction can lack message_start.
+    for (const msg of messages) observeChildDelivery(msg);
+    const filtered = messages.flatMap(msg => {
+      if (msg?.role !== "custom") return [msg];
+      const visible = projectDelivery(msg);
+      return visible ? [visible] : [];
+    });
+    if (filtered.length !== messages.length || filtered.some((m, i) => m !== messages[i])) return { messages: filtered };
+  };
+  /** Settlement skips passive notes; the model may still read them. Neither sees a retired instruction. */
+  const lastProjectedMessage = (messages: unknown[], forSettlement: boolean) => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = asRecord(messages[i]);
+      if (msg?.role === "bashExecution" && msg.excludeFromContext === true) continue; // Pi's !! command
+      if (msg?.role !== "custom" || msg.customType === GENERIC_REMINDER) return messages[i];
+      if (!forSettlement || scopedDeliveryType(msg.customType)) {
+        const visible = projectDelivery(msg, forSettlement);
+        if (visible) return visible;
+      }
+    }
+  };
+  /** Only native types identify scheduler notifications, never a user's quoted text. */
+  const observeTaskWake = (raw: unknown): boolean => {
+    const message = asRecord(raw);
+    if (message?.role !== "custom") return false;
+    if (message.customType === GENERIC_REMINDER) {
+      // An independent reminder survives closure but cannot reopen the old
+      // generation, its tickets, or its children. It grants no new authority.
+      if (wakeRequestClosed() && !userStopLatched) clearObservedRuns();
+    } else {
+      if (message.customType !== BOUND_WAKE_TYPE || asRecord(message.details)?.kind !== "task") return false;
+      if (!currentBoundWake(raw)) return true; // A late message does not touch the replacement's wake.
+    }
+    resetReminderTurn();
+    cancelWaitVerification();
+    boundaryVeto = false;
+    notified = false;
+    return true;
+  };
   // The persisted session transcript path for the CURRENT session. Positive
   // reconciliation reads it because the commit point is the PERSISTED transcript,
   // not an event. Empty means "no transcript to read", in which case a claim is
@@ -819,28 +821,19 @@ export function registerSessionSupervisor(
     return { ok: true, tasks: snapshot.tasks };
   };
 
-  /** Clear one task's armed timer, if any. */
-  const clearTaskTimer = (id: string) => {
-    const handle = taskTimers.get(id);
-    if (handle === undefined) return;
-    taskTimers.delete(id);
-    try {
-      cancelScheduled(handle);
-    } catch {
-      // best-effort only
+  /** Remove the handle before cancelling: an escaped callback is already fenced. */
+  const clearTimer = (timers: Map<string, unknown>, id: string) => {
+    const handle = timers.get(id);
+    timers.delete(id);
+    if (handle !== undefined) {
+      try { cancelScheduled(handle); } catch { /* best-effort */ }
     }
   };
-
-  /** Cancel every armed task timer. */
+  const clearTaskTimer = (id: string) => clearTimer(taskTimers, id);
+  const clearReceiptTimer = (id: string) => clearTimer(receiptTimers, id);
   const clearAllTaskTimers = () => {
-    for (const handle of taskTimers.values()) {
-      try {
-        cancelScheduled(handle);
-      } catch {
-        // best-effort only
-      }
-    }
-    taskTimers.clear();
+    for (const id of taskTimers.keys()) clearTaskTimer(id);
+    for (const id of receiptTimers.keys()) clearReceiptTimer(id);
   };
 
   /**
@@ -858,8 +851,48 @@ export function registerSessionSupervisor(
    * DUE, and UNCLAIMED. The structural invariant is the `occurrenceId` check -
    * this SAME predicate is used by arming and pumping.
    */
-  const taskEligible = (task: ScheduledTask): boolean =>
-    task.occurrenceId === undefined;
+  const activeWake = (task: ScheduledTask) => activeWakeTasks.has(task) && task.wakeRequest === taskWakeBinding();
+  const taskEligible = (task: ScheduledTask): boolean => ownershipState === "active" && !failedClaims.has(task) && task.occurrenceId === undefined &&
+    (task.wakeRequest === undefined || (activeWake(task) && wakeEnabled()));
+
+  /** Only an armed check explicitly selected for this turn can replace an immediate continuation. */
+  const hasScheduledWake = (ctx: SupervisorContext): boolean => {
+    if (selectedWakeId === undefined || ownershipState !== "active" || sessionIdentity(ctx) !== currentSessionId) return false;
+    const task = tasks.get(selectedWakeId);
+    return task !== undefined && task.wakeRequest !== undefined && taskEligible(task) &&
+      (taskTimers.has(task.id) || (task.nextRunAtMs <= now() && !isIdle(ctx))); // due check will run at agent_settled
+  };
+
+  /** End only this request's automatic checks, never the session's independent reminders. */
+  const retireScheduledWakes = (ctx?: SupervisorContext, closeRequest = false) => {
+    if (ctx !== undefined && sessionIdentity(ctx) !== currentSessionId) return;
+    resetReminderTurn();
+    // The host cannot retract submitted tickets. Reject them even if a fresh
+    // registration later adopts this generation and compaction hid its stop.
+    if (closeRequest && !wakeRequestClosed()) {
+      closedWakeRequest = wakeRequest();
+      try { api.appendEntry?.(CLOSED_REQUEST, { session: currentSessionId, request: closedWakeRequest }); } catch { /* live closure still holds */ }
+    }
+    const retired = [...tasks.values()].filter(activeWake);
+    if (!retired.length) return;
+    for (const task of retired) {
+      activeWakeTasks.delete(task);
+      clearTaskTimer(task.id);
+      clearReceiptTimer(task.id);
+      // A submitted occurrence retains its ORIGINAL binding for exact receipt
+      // reconciliation. It cannot be sent twice, even after retirement.
+      if (!task.occurrenceId) tasks.delete(task.id);
+    }
+    const saved = persistSnapshot().ok;
+    if (!saved) for (const task of retired) tasks.set(task.id, task);
+    // A claimed ticket may still be queued in Pi. Revoke its binding without
+    // changing its immutable receipt or closing an otherwise resumable request.
+    if (!saved || (!closeRequest && retired.some(task => task.occurrenceId !== undefined))) {
+      wakeFence = { session: currentSessionId, request: wakeRequest(), binding: `${mintLineageToken()}:${observationEpoch}` };
+      try { api.appendEntry?.(WAKE_FENCE_ENTRY, wakeFence); } catch { /* best-effort */ }
+    }
+    if (!saved && schedulerTui) notify(undefined);
+  };
 
   /** Arm one UNCLAIMED task's callback against the CURRENT registration fence. */
   const armTask = (task: ScheduledTask) => {
@@ -871,13 +904,57 @@ export function registerSessionSupervisor(
     clearTaskTimer(task.id);
     const token = registrationToken;
     const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, task.nextRunAtMs - now()));
-    const handle = schedule(() => pumpTask(task.id, token), delay);
+    const handle = schedule(() => {
+      if (tasks.get(task.id) === task && taskTimers.get(task.id) === handle) pumpTask(task.id, token);
+    }, delay);
     taskTimers.set(task.id, handle);
   };
 
-  /** Arm every UNCLAIMED task in memory (ownership already scoped to it). */
-  const armCurrentSessionTasks = () => {
-    for (const task of tasks.values()) armTask(task);
+  /** Initial load may arm generic reminders before request restoration. */
+  const armCurrentSessionTasks = (includeWakes = true) => {
+    for (const task of tasks.values()) if (includeWakes || task.wakeRequest === undefined) armTask(task);
+  };
+
+  /** Pi's extension send is void; one observational deadline covers a consumed
+   * or refused selected send even when the parked parent never settles again. */
+  const watchTaskReceipt = (task: ScheduledTask) => {
+    const occurrence = task.occurrenceId;
+    if (!occurrence || !activeWake(task) || !wakeEnabled()) return;
+    clearReceiptTimer(task.id);
+    const token = registrationToken;
+    const handle = schedule(() => {
+      if (receiptTimers.get(task.id) !== handle || token !== registrationToken) return;
+      receiptTimers.delete(task.id);
+      if (tasks.get(task.id) !== task || !activeWake(task) || task.occurrenceId !== occurrence || !wakeEnabled()) return;
+      if (!hasReceipt(task, readReceipts())) {
+        selectedSendsThisTurn.delete(occurrence);
+        notify(undefined); // No replay, including for a host that threw or swallowed the send.
+      }
+    }, WAIT_RECHECK_MS);
+    (handle as { unref?: () => void } | null)?.unref?.();
+    receiptTimers.set(task.id, handle);
+  };
+
+  /** Restore only positively bound checks. A claimed record can regain a
+   * receipt observer, never permission for another send. */
+  const restoreScheduledChecks = (ctx: SupervisorContext, turn: ReturnType<typeof modelTurnState>) => {
+    if (!wakeEnabled() || sessionIdentity(ctx) !== currentSessionId) return;
+    for (const raw of readSessionEntries(ctx.sessionManager)) {
+      const entry = asRecord(raw), data = asRecord(entry?.data);
+      if (entry?.type !== "custom" || data?.session !== currentSessionId) continue;
+      if (entry.customType === WAKE_FENCE_ENTRY && data.request === wakeRequest() && typeof data.binding === "string")
+        wakeFence = { session: currentSessionId, request: wakeRequest(), binding: data.binding };
+      if (entry.customType === WAKE_SELECTION && data.request === taskWakeBinding())
+        selectedWakeId = typeof data.id === "string" ? data.id : undefined;
+    }
+    for (const task of tasks.values()) {
+      if (task.wakeRequest !== taskWakeBinding()) continue;
+      activeWakeTasks.add(task);
+      if (turn === "failed") continue;
+      if (task.occurrenceId) watchTaskReceipt(task);
+      else armTask(task);
+    }
+    if (turn === "failed") retireScheduledWakes(ctx); // Keep this veto even if compaction hides the failure.
   };
 
   /**
@@ -900,7 +977,13 @@ export function registerSessionSupervisor(
       armTask(task);
       return;
     }
-    if (typeof api.sendUserMessage !== "function") {
+    if (!api.sendMessage && !api.sendUserMessage) {
+      clearTaskTimer(id);
+      return;
+    }
+    if (task.wakeRequest && taskContext && (!isIdle(taskContext) || hasPendingMessages(taskContext))) {
+      // Pi drains streaming follow-ups before before-settle sees DONE or a new
+      // request. Leave this due until settlement instead; no timer polling.
       clearTaskTimer(id);
       return;
     }
@@ -924,29 +1007,39 @@ export function registerSessionSupervisor(
     // CLAIM-BEFORE-SEND. Synchronously: mint the claim, verify ownership and
     // unchanged bytes, WRITE the claim, publish it, disarm the firing timer, and
     // ONLY THEN submit. No await anywhere in this span.
-    const previousOccurrence = task.occurrenceId;
-    task.occurrenceId = mintOccurrenceId();
+    const occurrence = task.occurrenceId = mintOccurrenceId();
+    if (api.sendMessage) task.nativeClaim = true;
     const persisted = persistSnapshot();
     if (!persisted.ok) {
-      // The claim did not land. Restore the exact pre-claim state (which was
-      // unclaimed by the eligibility check above) and retry later - nothing was
-      // sent, so no claim needs clearing.
-      task.occurrenceId = previousOccurrence;
-      clearTaskTimer(id);
-      const handle = schedule(() => pumpTask(id, token), TASK_PUMP_RETRY_MS);
-      taskTimers.set(id, handle);
+      delete task.occurrenceId;
+      delete task.nativeClaim;
+      if (persisted.code === "store_write_failed") {
+        // The original bytes and ownership are intact. Pause only this failed
+        // occurrence, not unrelated timers; reselect or reload to retry it.
+        failedClaims.add(task);
+        clearTaskTimer(id);
+        if (schedulerTui) notify(undefined);
+      } else pauseTaskStore();
       return;
     }
     clearTaskTimer(id);
-    // SUBMIT exactly once. The claim is already durable, so a throw/rejection here
-    // can only ever pause the occurrence, never re-enable it.
+    // Arm the receipt check before calling the host. Submission can synchronously
+    // re-enter a lifecycle hook, which must be able to cancel this exact observer.
+    watchTaskReceipt(task);
+    const prompt = taskFiringPrompt(task);
     try {
-      api.sendUserMessage(taskFiringPrompt(task), { deliverAs: "followUp" });
+      if (task.wakeRequest) {
+        // An in-flight selected wake holds only its own waking turn, and only
+        // up to its receipt deadline. A generic reminder never owns that turn.
+        if (selectedWakeId === id) selectedSendsThisTurn.add(occurrence);
+        sendBoundWake("task", occurrence, prompt);
+      } else if (api.sendMessage) {
+        api.sendMessage({ customType: GENERIC_REMINDER, display: false, content: prompt, details: {} },
+          { triggerTurn: true, deliverAs: "followUp" });
+      } else api.sendUserMessage?.(prompt, { deliverAs: "followUp" });
     } catch {
-      // A synchronous throw is an observable refusal; the claim STANDS.
+      selectedSendsThisTurn.delete(occurrence); // Keep the durable claim; never replay.
     }
-    // The occurrence is now inert. It is reconciled ONLY by positive transcript
-    // evidence on a later settlement or lifecycle event, never by a timer.
   };
 
   /** Map an extension error code and message into a tool failure result. */
@@ -963,6 +1056,51 @@ export function registerSessionSupervisor(
     return toolError("session_unavailable", "no active Pi session owns the task store");
   };
 
+  /** Only exact, persisted deliveries count. Pi's branch includes native rows
+   * before compaction or huge tool output, with no need to rescan a huge file. */
+  const readReceipts = (): Set<string> => {
+    const found = new Set<string>();
+    if (!currentSessionFile) return found;
+    const expected = new Map<string, ScheduledTask>();
+    for (const task of tasks.values()) if (task.occurrenceId) {
+      expected.set(taskFiringPrompt(task), task);
+      expected.set(legacyTaskFiringPrompt(task), task);
+    }
+    const inspect = (raw: unknown) => {
+      const row = asRecord(raw);
+      if (row?.type === "custom_message" && row.customType === BOUND_WAKE_TYPE) {
+        const data = asRecord(row.details);
+        if (data?.kind !== "task" || data.session !== currentSessionId || typeof data.prompt !== "string") return;
+        const task = expected.get(data.prompt);
+        if (task?.nativeClaim && task.wakeRequest && task.occurrenceId && data.request === task.wakeRequest && row.content === task.occurrenceId)
+          found.add(task.occurrenceId);
+      } else {
+        const generic = row?.type === "custom_message" && row.customType === GENERIC_REMINDER;
+        const text = generic ? row.content : deliveredUserText(raw);
+        const task = typeof text === "string" ? expected.get(text) : undefined;
+        if (task?.occurrenceId && (generic ? task.nativeClaim && !task.wakeRequest : !task.nativeClaim)) found.add(task.occurrenceId);
+      }
+    };
+    const taskSessionView = taskContext?.sessionManager;
+    if (typeof taskSessionView?.getBranch === "function") {
+      for (const entry of readSessionEntries(taskSessionView)) inspect(entry);
+    } else {
+      // Minimal legacy hosts have a session file but no native branch API.
+      for (const row of transcriptRows(readTranscriptTail(currentSessionFile))) inspect(row);
+    }
+    return found;
+  };
+  const hasReceipt = (task: ScheduledTask, receipts: Set<string>) => task.occurrenceId !== undefined && receipts.has(task.occurrenceId);
+
+  /** A failed automatic write invalidates this owner's ability to promise ANY
+   * future wake. Preserve the last authoritative records and fail closed until reload. */
+  const pauseTaskStore = () => {
+    ownershipState = "store_unreadable";
+    clearAllTaskTimers();
+    selectedSendsThisTurn.clear(); // A cancelled receipt observer no longer guards the boundary.
+    if (schedulerTui) notify(undefined);
+  };
+
   /**
    * Reconcile CLAIMED occurrences against POSITIVE transcript evidence. Only a
    * persisted `role: "user"` row carrying the COMPLETE generated firing prompt
@@ -973,14 +1111,13 @@ export function registerSessionSupervisor(
    */
   const reconcileClaims = () => {
     const store = ownedStore;
-    if (store === null || store.sessionId !== currentSessionId) return;
-    if (currentSessionFile.length === 0) return;
+    if (ownershipState !== "active" || store === null || store.sessionId !== currentSessionId || !currentSessionFile) return;
     const claimed = [...tasks.values()].filter((task) => task.occurrenceId !== undefined);
     if (!claimed.length) return;
-    const delivered = deliveredUserTexts(readTranscriptTail(currentSessionFile));
-    let changed = false;
+    const delivered = readReceipts();
+    const previous = new Map<string, ScheduledTask>();
     for (const task of claimed) {
-      if (!delivered.has(taskFiringPrompt(task)) && !delivered.has(legacyTaskFiringPrompt(task))) continue;
+      if (!hasReceipt(task, delivered)) continue;
       if (task.intervalMs !== undefined) {
         const advanced = advanceDuePast(task.intervalMs, task.nextRunAtMs, now());
         // `advanced` is only usable when it is the EXACT cursor. `advanceDuePast`
@@ -991,37 +1128,26 @@ export function registerSessionSupervisor(
           // Could not safely complete the arithmetic: keep the claim.
           continue;
         }
-        task.nextRunAtMs = advanced;
-        delete task.occurrenceId;
+        const next = { ...task, nextRunAtMs: advanced };
+        delete next.occurrenceId;
+        delete next.nativeClaim;
+        tasks.set(task.id, next);
       } else {
         tasks.delete(task.id);
       }
-      changed = true;
+      previous.set(task.id, task);
     }
-    if (!changed) return;
-    const persisted = persistSnapshot();
-    if (!persisted.ok) {
-      // Reconciliation could not land: the authoritative bytes could not be
-      // rewritten FROM MEMORY. Do NOT adopt whatever is now on disk: an
-      // unexpected valid-byte change is precisely the case the cut-off rule
-      // covers (`store_changed`), and adopting it would let an externally
-      // introduced due reminder be armed and submitted on the next arm pass.
-      // Keep the last known in-memory state, stop mutating, and mark the store
-      // unreadable so no tool writes over the snapshot until a reload lands.
-      //
-      // A FAILED reload must not blank the map either: replacing a known-good
-      // state with `new Map()` made list_tasks report nothing and let a later
-      // schedule overwrite the intact on-disk snapshot, silently deleting
-      // unrelated reminders (including unaccepted claims).
-      clearAllTaskTimers();
-      ownershipState = "store_unreadable";
+    if (!previous.size) return;
+    if (!persistSnapshot().ok) {
+      // Restore every old cursor and claim, including deleted one-shots. Do
+      // not adopt foreign bytes or let a later tool write this speculative map.
+      for (const [id, task] of previous) tasks.set(id, task);
+      pauseTaskStore();
       return;
     }
+    for (const id of previous.keys()) clearReceiptTimer(id);
     armCurrentSessionTasks();
   };
-
-  /** Small bounded retry for a pump that could not claim (write blocked). */
-  const TASK_PUMP_RETRY_MS = 1000;
 
   /** The `schedule_task` tool. */
   const scheduleTaskTool = (args: unknown) => {
@@ -1029,16 +1155,26 @@ export function registerSessionSupervisor(
     if (guard !== null) return guard;
     const parsed = parseTaskToolParams(args);
     if ("error" in parsed) return toolError(parsed.error, parsed.message);
-    if (tasks.has(parsed.id)) {
+    const existing = tasks.get(parsed.id);
+    if (parsed.waitForResult && !wakeEnabled()) {
+      return toolError("wake_unavailable", "a result check requires a saved, uninterrupted TUI session with native follow-up delivery");
+    }
+    // A waking model can book its NEXT check before agent_settled. Only the
+    // exact persisted receipt releases a selected one-shot's claimed id. Replace
+    // it in one guarded write: a failure leaves the original durable claim intact.
+    const completed = existing !== undefined && existing.wakeRequest !== undefined && existing.occurrenceId !== undefined &&
+      ownershipState === "active" && hasReceipt(existing, readReceipts());
+    if (existing !== undefined && !completed && !(parsed.waitForResult && existing.prompt === parsed.prompt &&
+        existing.intervalMs === undefined && existing.occurrenceId === undefined)) {
       return toolError("task_exists", `a reminder with id ${JSON.stringify(parsed.id)} already exists`);
     }
-    if (tasks.size >= TASK_MAX_COUNT) {
+    if (existing === undefined && tasks.size >= TASK_MAX_COUNT) {
       return toolError(
         "task_limit",
         `the session already holds ${TASK_MAX_COUNT} reminders; cancel one before scheduling another`,
       );
     }
-    const due = now() + parsed.delayMs;
+    const due = existing && !completed ? existing.nextRunAtMs : now() + parsed.delayMs;
     if (!Number.isSafeInteger(due)) {
       return toolError("time_overflow", "the computed due time is outside the safe integer range");
     }
@@ -1048,13 +1184,22 @@ export function registerSessionSupervisor(
       nextRunAtMs: due,
     };
     if (parsed.intervalMs !== undefined) task.intervalMs = parsed.intervalMs;
+    if (parsed.waitForResult) task.wakeRequest = taskWakeBinding();
     tasks.set(task.id, task);
     const persisted = persistSnapshot();
     if (!persisted.ok) {
-      tasks.delete(task.id);
+      if (existing) tasks.set(task.id, existing);
+      else tasks.delete(task.id);
       return toolError(persisted.code, persisted.message);
     }
-    // Only now publish the in-memory record and arm its timer.
+    if (completed) clearReceiptTimer(task.id);
+    if (parsed.waitForResult) {
+      activeWakeTasks.add(task);
+      persistRequestGeneration(observationEpoch);
+      selectedWakeId = task.id;
+      try { api.appendEntry?.(WAKE_SELECTION, { session: currentSessionId, request: task.wakeRequest, id: task.id }); }
+      catch { /* A booked timer still fires without a restored selection. */ }
+    }
     armTask(task);
     return taskToolResult({ status: "scheduled", task: taskView(task) });
   };
@@ -1082,6 +1227,8 @@ export function registerSessionSupervisor(
       return toolError(persisted.code, persisted.message);
     }
     clearTaskTimer(parsed.id);
+    clearReceiptTimer(parsed.id);
+    if (task.occurrenceId) selectedSendsThisTurn.delete(task.occurrenceId);
     return taskToolResult({ status: "cancelled", id: parsed.id, previousStatus });
   };
 
@@ -1097,9 +1244,14 @@ export function registerSessionSupervisor(
         return toolError("invalid_arguments", `unknown argument ${JSON.stringify(key)}`);
       }
     }
+    // Project confirmed one-shots as complete without changing a single byte.
+    // If persistence is paused, expose known durable records, not a speculative view.
+    let receipts: Set<string> | undefined;
     const views = [...tasks.values()]
+      .filter(task => ownershipState !== "active" || !task.wakeRequest || !task.occurrenceId || !hasReceipt(task, receipts ??= readReceipts()))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-      .map(taskView);
+      .map(task => task.occurrenceId === undefined && !taskEligible(task)
+        ? { ...taskView(task), status: "paused" } : taskView(task));
     return taskToolResult({ status: "listed", tasks: views });
   };
 
@@ -1109,13 +1261,13 @@ export function registerSessionSupervisor(
    * action: the claim arm handles uncertainty (never a submission), the pump arm
    * handles eligible work. It never arms a retry loop.
    */
-  const reconcileAndArm = () => {
+  const reconcileAndArm = (): boolean => {
     reconcileClaims();
     for (const task of [...tasks.values()]) {
-      if (task.occurrenceId !== undefined) continue; // claimed: never automatically eligible
-      if (task.nextRunAtMs > now()) continue; // not due: leave its own timer armed
+      if (!taskEligible(task) || task.nextRunAtMs > now()) continue;
       pumpTask(task.id, registrationToken);
     }
+    return selectedSendsThisTurn.size !== 0;
   };
 
   /**
@@ -1162,9 +1314,15 @@ export function registerSessionSupervisor(
    * running over an unowned or unreadable store.
    */
   const noteSession = (ctx: SupervisorContext) => {
+    schedulerTui = isTui(ctx);
+    taskContext = ctx;
     const identity = sessionIdentity(ctx);
     if (identity.length === 0) return;
     if (identity === currentSessionId && ownedStore !== null) return;
+    // Switching the local owner isn't a turn in either journal. Restore its
+    // own selection later rather than appending a false reset to the new branch.
+    selectedWakeId = undefined;
+    selectedSendsThisTurn.clear();
     // Leave the previous session's ownership and timers behind.
     clearAllTaskTimers();
     releaseOwnership(ownedStore);
@@ -1189,7 +1347,7 @@ export function registerSessionSupervisor(
     ownershipState = "active";
     tasks = new Map();
     for (const task of loaded.tasks) tasks.set(task.id, task);
-    armCurrentSessionTasks();
+    armCurrentSessionTasks(false); // Bound checks need their restored request and interruption state first.
   };
 
 
@@ -1249,6 +1407,7 @@ export function registerSessionSupervisor(
   };
   /** Wipe the observed-run ledger and open a new request epoch. */
   const clearObservedRuns = () => {
+    clearChildWakeState();
     observedRuns = new Map();
     provenance = new Map();
     currentOwnerRuns = new Set();
@@ -1257,6 +1416,7 @@ export function registerSessionSupervisor(
     // knows the request in progress and does not mistake an older request's
     // provenance for the current one.
     persistRequestGeneration(observationEpoch);
+    if (userStopLatched) persistInterruption(); // A new generation is not necessarily a human resumption.
   };
 
   /**
@@ -1404,6 +1564,7 @@ export function registerSessionSupervisor(
       };
       provenance.set(runId, record);
       persistProvenance(record);
+      noteChildActivity(runId);
     }
   };
 
@@ -1432,9 +1593,10 @@ export function registerSessionSupervisor(
   const observeTerminal = (payload: unknown) => {
     if (payload === null || typeof payload !== "object") return;
     const event = payload as Record<string, unknown>;
-    // PG4: only the terminal transition retires provenance. Any other lifecycle
-    // status on this topic (started / stopping / unknown) is IGNORED rather than
-    // treated as an ending.
+    // A real transition can justify checking a previously unanswered RPC again;
+    // only a root-scoped stop below can actually retire the run.
+    if (event.status !== "started" && event.status !== "stopping" && event.status !== "stopped") return;
+    if (typeof event.runId === "string") noteChildActivity(event.runId);
     if (event.status !== "stopped") return;
 
     const aggregateRunId = typeof event.runId === "string" && event.runId.length > 0 ? event.runId : "";
@@ -1501,46 +1663,43 @@ export function registerSessionSupervisor(
    * Register the two SETTLED observation topics ONCE per registration.
    *
    * A missing `on`, an unsupported topic, or a throwing subscriber leaves the
-   * ledger empty, which can only make an escalation unverified. Nothing here
-   * launches, resumes, or cancels a run.
-   *
-   * `observationTopicsReady` records that BOTH subscriptions were installed. The
-   * idle gate depends on it: without a working ledger we cannot prove any
-   * subagent is idle, and "unknown" must mean "do not nudge". Checking only
-   * whether `api.events.on` EXISTS would miss a subscriber that throws, so the
-   * flag is set from the actual subscribe attempts.
+   * ledger incomplete. A missing START can never corroborate a wake; missing
+   * terminal observations are covered by rechecking the exact run via RPC.
    */
   const observeRunEvents = () => {
     const bus = api.events;
     if (bus === undefined || typeof bus.on !== "function") return;
-    let installed = 0;
     for (const topic of [OBSERVED_RUN_START_TOPIC, OBSERVED_RUN_TERMINAL_TOPIC]) {
       try {
         bus.on(topic, (event: unknown) => {
           if (topic === OBSERVED_RUN_START_TOPIC) observeStart(event);
           else observeTerminal(event);
         });
-        installed += 1;
       } catch {
-        // A bus that refuses a subscription cannot attest anything, so the
-        // ledger is not usable and the idle gate must fail closed.
+        // A bus that refuses this topic cannot attest the corresponding transition.
       }
     }
-    if (installed === 2) observationTopicsReady = true;
   };
 
   /**
    * True only when the host reports an idle agent; unknown means not idle.
    *
-   * This is the MAIN agent's idleness ONLY. It says nothing about subagents: a
-   * settle while a child still runs reports `true` here. See
-   * `subagentsKnownIdle` for the other half of "real idle".
+   * This is the main agent's idleness only. Child wake ownership is proven
+   * separately through the correlated status RPC.
    */
   const isIdle = (ctx: SupervisorContext): boolean => {
     try {
       return ctx?.isIdle?.() === true;
     } catch {
       return false;
+    }
+  };
+
+  const hasPendingMessages = (ctx: SupervisorContext): boolean => {
+    try {
+      return ctx.hasPendingMessages?.() === true;
+    } catch {
+      return false; // No affirmative queue evidence.
     }
   };
 
@@ -1630,77 +1789,25 @@ export function registerSessionSupervisor(
 
   // --- Idle auto-continue (SIMPLE poll-and-nudge) --------------------------
 
-  /**
-   * Set the user-stop latch from a raw interrupt observation.
-   *
-   * Set SYNCHRONOUSLY so the next settlement observes it, and cleared ONLY by a
-   * genuine new interactive/rpc request (`resetForInput`). An automatic nudge is
-   * NOT genuine input, so a nudge cannot clear its own block.
-   */
-  const latchUserStop = () => {
-    userStopLatched = true;
-  };
-
-  /**
-   * Bind the raw terminal-input observer for interrupt detection.
-   *
-   * The real `ExtensionUIContext` exposes no queryable binding table, so only the
-   * raw byte stream sees a genuine interrupt. The listener is OBSERVATIONAL - it
-   * returns `undefined` so the bytes are never consumed or rewritten - and
-   * matches only the conservative interrupt set. A host without the surface, or
-   * one whose install throws, leaves NO listener: an unobservable interrupt
-   * simply does not latch, and the cooldown still bounds nudging.
-   *
-   * Only installed once per live UI surface: a re-install on the SAME surface
-   * would double-register the observer, while a rebind on a DIFFERENT surface
-   * first drops the old listener so the observer never outlives its surface.
-   */
-  const bindTerminalAbortListener = (ctx: SupervisorContext) => {
-    const ui = ctx?.ui;
-    if (ui === null || ui === undefined || typeof ui.onTerminalInput !== "function") {
-      if (terminalInputDisposer !== null || terminalInputHandler !== null) unbindTerminalAbortListener();
-      return;
-    }
-    if (terminalInputSurface === ui && terminalInputHandler !== null) return;
-    if (terminalInputHandler !== null) unbindTerminalAbortListener();
-    const handler: TerminalInputHandler = (data: string) => {
-      if (terminalInputMatchesInterrupt(data)) latchUserStop();
-      // Observational only: leave the input COMPLETELY untouched.
-      return undefined;
-    };
+  const persistInterruption = () => {
     try {
-      const returned = ui.onTerminalInput(handler);
-      terminalInputHandler = handler;
-      // RETAIN the host's unsubscribe disposer (the installed host returns one).
-      terminalInputDisposer = typeof returned === "function" ? (returned as () => void) : null;
-      terminalInputSurface = ui;
-    } catch {
-      // A host that refuses the listener leaves NO observer (fails closed).
-      terminalInputHandler = null;
-      terminalInputDisposer = null;
-      terminalInputSurface = null;
-    }
+      api.appendEntry?.(INTERRUPTED_REQUEST, { session: currentSessionId, request: wakeRequest() });
+    } catch { /* The live latch still applies if the host cannot persist the interruption. */ }
   };
-
-  /**
-   * Drop the raw terminal-input observer on shutdown/session replacement.
-   *
-   * The host RETURNS an unsubscribe function, so the listener is genuinely
-   * REMOVED by invoking it; merely clearing the local reference would leak one
-   * observer per torn-down surface. A throwing disposer is swallowed.
-   */
-  const unbindTerminalAbortListener = () => {
-    const disposer = terminalInputDisposer;
-    terminalInputHandler = null;
-    terminalInputDisposer = null;
-    terminalInputSurface = null;
-    if (disposer !== null) {
-      try {
-        disposer();
-      } catch {
-        // best-effort only: a refusing disposer must not break teardown.
-      }
-    }
+  // Pi's compact() aborts the active run *before* session_before_compact. The
+  // installed pi-subagents bridge records that call synchronously, keyed by the
+  // exact session manager. Read its fact without consuming the bridge's signal.
+  const isCompactionAbort = (ctx: SupervisorContext) => {
+    const captures = Reflect.get(globalThis, Symbol.for("pi-subagents.compaction-interruption.v1"));
+    return ctx.sessionManager !== undefined && captures instanceof WeakMap && captures.get(ctx.sessionManager)?.interrupted === true;
+  };
+  /** An abort with no compaction evidence is a stop; a raw keypress never is. */
+  const latchUserStop = () => {
+    forgetInputs(); // A second abort also supersedes inputs submitted before it.
+    if (userStopLatched) return;
+    userStopLatched = true;
+    persistInterruption();
+    cancelWaitVerification();
   };
 
   /**
@@ -1732,149 +1839,194 @@ export function registerSessionSupervisor(
     }
   };
 
-  /**
-   * Whether a child's on-disk status proves the run has CLOSED.
-   *
-   * The accepted set is pi-subagents' OWN terminal vocabulary, taken from the
-   * installed package so the two cannot drift:
-   *   - `TERMINAL_STATES = new Set(["complete", "failed", "stopped", "rejected"])`
-   *     (`bundle/chunk-5YIITCPD.js:1227`)
-   * `partial` is additionally treated as closed because it IS in the package's
-   * `isTerminalJobStatus` predicate (`:447`) - a partial run has ended, even
-   * though its result is incomplete.
-   *
-   * Deliberately NOT `ownerStateIsTerminal`: that function treats `paused` as
-   * non-terminal because a paused run is not a proven automatic wake OWNER, which
-   * is the right question for AUTHORIZING a silent wait. Here the question is the
-   * opposite one - does this child still occupy the session? - and a `paused` run
-   * is retained by the runtime and may still hold live descendants, so for
-   * ACTIVITY it stays unresolved. Blocking a nudge grants no authority, so the
-   * asymmetry is safe.
-   */
-  const childStatusClosed = (state: string | null): boolean =>
-    state === "complete" ||
-    state === "failed" ||
-    state === "stopped" ||
-    state === "rejected" ||
-    state === "partial";
+  type ChildAsk = { runId: string; id: string; check: boolean };
+  const childRequestPrompt = ({ id, check }: ChildAsk) => check
+    ? `The reply to child request ${JSON.stringify(id)} failed. Check subagent_supervisor({ action: "pending" }); reply only to a still-pending request for this objective. Do not relaunch or infer permission.`
+    : `A child has an unanswered blocking supervisor request. Reply with subagent_supervisor({ action: "reply", replyTo: ${JSON.stringify(id)}, message }). Give only permitted facts or an in-scope decision; otherwise ask the same child to return partial work and name its blocker. Do not wait, relaunch, or infer permission.`;
 
-  /**
-   * Whether available lifecycle evidence establishes that NO relevant subagent
-   * remains unresolved - i.e. "real idle" also holds for children.
-   *
-   * The whole-point inversion: this returns `false` (do not nudge) both when a
-   * child is known to be running AND when the evidence is UNKNOWN. Unknown must
-   * never degrade into permission, because nudging into live work is the defect
-   * this exists to fix.
-   *
-   * Inventory is the UNION of the live ledger and the provenance index. Input or
-   * tree replacement CLEARS both (`clearObservedRuns`), but a new request does
-   * not terminate an earlier child, so a reload/restore path that recovers the
-   * prior rows still blocks. Records from a PREVIOUS request epoch therefore
-   * still count: an outstanding child does not stop mattering because we started
-   * a new turn. This is a deliberately broader scope than the ownership checks
-   * use - and that is safe precisely because blocking a nudge confers nothing.
-   *
-   * Only rows bound to THIS session (by bare UUID) are considered. A positively
-   * foreign session's row is excluded.
-   *
-   * FAIL DIRECTION (user decision, m02697): when a child's state cannot be
-   * DETERMINED AT ALL - no lifecycle view, no usable identity, no readable
-   * `status.json` - the run is treated as DEAD rather than live. The user's
-   * reasoning: a main agent waiting on a child that can never be observed would
-   * otherwise stall FOREVER, and a stall is unbounded while a spurious nudge is
-   * cheap and self-correcting (the nudge says "continue if not finished", so it
-   * is harmless against finished work).
-   *
-   * This does NOT override POSITIVE evidence of life. A readable `running` or
-   * `paused` state is proof the child occupies the session, so it still blocks.
-   * The rule applies only to genuinely undeterminable cases - "unknown" is not
-   * the same as "known not to be terminal".
-   */
-  const subagentsKnownIdle = (ctx: SupervisorContext): boolean => {
-    // No lifecycle view at all: nothing can be determined, so treat every child
-    // as dead and allow the nudge (see FAIL DIRECTION above).
-    if (!observationTopicsReady) return true;
+  /** Bind a native foreground launch or exact reply attempt to the request that issued it. */
+  const observeChildCall = (raw: unknown) => {
+    const call = asRecord(raw), args = asRecord(call?.args);
+    if (typeof call?.toolCallId !== "string" || !args) return;
+    if (call.toolName === "subagent" && args.action === undefined) foregroundLaunchCalls.add(call.toolCallId);
+    if (call.toolName === "subagent_supervisor" && args.action === "reply" && typeof args.replyTo === "string") replyCalls.set(call.toolCallId, args.replyTo);
+  };
+
+  /** The marker precedes work in this generation. Duplicate markers written on START do not reset it. */
+  const restoreChildDeliveries = (entries: unknown[]) => {
+    let current = false;
+    const messages: unknown[] = [];
+    for (const raw of entries) {
+      const entry = asRecord(raw);
+      if (entry?.type === "custom" && entry.customType === REQUEST_GENERATION_CUSTOM_TYPE) {
+        const data = asRecord(entry.data);
+        current = data?.domain === currentRuntimeInstanceId() && data.lineage === lineageToken && data.generation === observationEpoch;
+      }
+      const msg = asRecord(entry?.message);
+      if (current && entry?.type === "message" && msg?.role === "assistant" && Array.isArray(msg.content)) {
+        for (const item of msg.content) {
+          const call = asRecord(item);
+          if (call?.type === "toolCall") observeChildCall({ toolName: call.name, toolCallId: call.id, args: call.arguments });
+        }
+      }
+      if (current) messages.push(raw);
+    }
+    // A foreground ask may precede its launch tool result. Bind the results first,
+    // then replay native asks, list snapshots and exact replies in their original order.
+    for (const raw of messages) bindForegroundResult(asRecord(asRecord(raw)?.message));
+    for (const raw of messages) observeChildDelivery(raw, false, true);
+  };
+
+  const bindForegroundResult = (message: Record<string, unknown> | undefined) => {
+    if (message?.role !== "toolResult" || message.toolName !== "subagent" || typeof message.toolCallId !== "string" ||
+        !foregroundLaunchCalls.delete(message.toolCallId) || message.isError !== false) return;
+    const details = asRecord(message.details);
+    if (typeof details?.runId === "string" && Array.isArray(details.results) && details.results.some(row => asRecord(row)?.detached === true)) {
+      foregroundChildren.add(details.runId);
+    }
+  };
+
+  const childBoundHere = (runId: string) => {
+    if (foregroundChildren.has(runId)) return true;
+    const run = provenance.get(runId);
+    return run !== undefined && run.requestEpoch === observationEpoch && run.sessionUuid === sessionUuid(currentSessionId);
+  };
+
+  const currentAskState = (runId: string, id: string) => {
+    if (userStopLatched || wakeRequestClosed() || !childBoundHere(runId) || provenance.get(runId)?.terminal ||
+        unavailableChildWakes.get(runId) === "delivered" || unavailableChildWakes.get(runId) === "retired") return;
+    return childRequests.get(runId)?.get(id);
+  };
+
+  /** The notifier keeps previews only in content. Never pass a whole mixed batch or guess a preview boundary. */
+  const currentCompletion = (msg: Record<string, unknown>) => {
+    const runs = asRecord(msg.details)?.runs;
+    if (userStopLatched || wakeRequestClosed() || !Array.isArray(runs)) return;
+    const current = runs.filter(r => typeof r?.runId === "string" && childBoundHere(r.runId));
+    if (!current.length) return;
+    if (current.length === runs.length) return msg;
+    // pi-subagents 0.90 formatGroupedCompletion: numbered headers in details.runs order.
+    // A preview can quote a header. Unless *all* separators are unique and ordered,
+    // give only the owned IDs so the parent can retrieve their results without resubmission.
+    const text = typeof msg.content === "string" ? msg.content : "";
+    const lines = text.split("\n");
+    const starts = runs.map((r, i) => {
+      if (typeof r?.agent !== "string") return -1;
+      const origin = r.scheduleOrigin;
+      const header = `${i + 1}. ${r.agent}${r.taskInfo ?? ""}${origin ? ` — scheduled run from ${origin.name ?? origin.id} (schedule ${origin.id})` : ""}`;
+      const start = lines.indexOf(header);
+      return start === lines.lastIndexOf(header) ? start : -1;
+    });
+    const split = lines[0].startsWith(`Background tasks completed (${runs.length}): `) && starts[0] === 2 &&
+      starts.every((start, i) => start >= 2 && (i === 0 || start > starts[i - 1]));
+    const content = split ? runs.flatMap((r, i) => current.includes(r) ? [lines.slice(starts[i], starts[i + 1]).join("\n").trimEnd()] : []).join("\n\n")
+      : `Completion received. Retrieve the existing results for these runs without relaunching: ${current.map(r => r.runId).join(", ")}.`;
+    return { ...msg, content, details: { runs: current } };
+  };
+
+  /** Read native receipts from live messages, compacted branch entries or projected messages.
+   * Replaying a notice cannot undo an exact reply. No prose or attempted tool call is a receipt. */
+  const observeChildDelivery = (raw: unknown, live = false, restoring = false): boolean => {
+    const entry = asRecord(raw);
+    const message = entry?.type === "message" ? asRecord(entry.message) : entry;
+    if (!message) return false;
+    if (live && pendingRecovery && currentBoundWake(message)?.ticket === pendingRecovery.ticket) return true;
+    const details = asRecord(message.details);
+    const customMessage = message.role === "custom" || message.type === "custom_message";
+    const tool = message.role === "toolResult" ? message.toolName : undefined;
+    const callId = message.toolCallId;
+    if (live) bindForegroundResult(message);
+    const bound = (runId: string) => foregroundChildren.has(runId) || provenance.has(runId);
+    if (tool === "subagent_supervisor" && (live || restoring)) {
+      const attempted = typeof callId === "string" ? replyCalls.get(callId) : undefined;
+      if (typeof callId === "string") replyCalls.delete(callId);
+      if (message.isError === true && attempted !== undefined) {
+        // A refusal is neither a success nor proof of withdrawal. Ask for the native list, not an identical retry.
+        for (const asks of childRequests.values()) if (asks.get(attempted) === "owed") asks.set(attempted, "check");
+        return true;
+      }
+      if (message.isError === false && Array.isArray(details?.pending)) {
+        // Native `pending`/`list` returns ALL requests in the parent session after pruning expired/withdrawn asks.
+        const pending = details.pending.map(asRecord);
+        if (!pending.every(row => typeof row?.runId === "string" && typeof row.id === "string" && typeof row.expectsReply === "boolean")) return false;
+        for (const [runId, asks] of childRequests) for (const id of asks.keys()) {
+          if (!pending.some(row => row?.runId === runId && row?.id === id && row?.expectsReply === true)) asks.set(id, "closed");
+        }
+        for (const row of pending) {
+          if (!row || row.expectsReply !== true || typeof row.runId !== "string" || typeof row.id !== "string" || !bound(row.runId)) continue;
+          let asks = childRequests.get(row.runId);
+          if (!asks) childRequests.set(row.runId, asks = new Map());
+          if (asks.get(row.id) !== "closed") asks.set(row.id, "owed");
+        }
+        return true;
+      }
+    }
+    if (customMessage && message.customType === "subagent-notify") {
+      if (!Array.isArray(details?.runs)) return false;
+      let bound = false;
+      for (const run of details.runs) {
+        const id = asRecord(run)?.runId;
+        if (typeof id !== "string" || !childBoundHere(id)) continue;
+        unavailableChildWakes.set(id, "delivered");
+        bound = true;
+      }
+      return bound;
+    }
+    const request = customMessage && message.customType === "subagent_supervisor_request" && details?.expectsReply === true;
+    const journal = message.type === "custom" && message.customType === "subagent_supervisor_reply";
+    const reply = message.role === "toolResult" && message.toolName === "subagent_supervisor" && message.isError === false;
+    if (!request && !reply && !journal) return false;
+    const data = journal ? asRecord(message.data) : details;
+    const id = reply ? data?.replyTo : data?.requestId;
+    const runId = data?.runId;
+    if (typeof id !== "string" || !id || typeof runId !== "string" || !runId) return false;
+    let requests = childRequests.get(runId);
+    // Delivery to this session is not membership in this request. A foreground run
+    // has no async START, but its exact launch result can attest its detached ID.
+    if (!bound(runId)) return false;
+    if (!requests) childRequests.set(runId, requests = new Map());
+    if (!request) requests.set(id, "closed");
+    else if (!requests.has(id)) requests.set(id, "owed");
+    return !request || currentAskState(runId, id) === "owed";
+  };
+
+  /** A live child waiting on its parent cannot own the parent's next turn. */
+  const blockingChildRequest = (ctx: SupervisorContext): ChildAsk | undefined => {
     const uuid = sessionUuid(sessionIdentity(ctx));
-    const candidates = new Map<string, { run: ObservedRun | null; record: ProvenanceRecord | null }>();
-    for (const run of observedRuns.values()) {
-      candidates.set(run.runId, { run, record: provenance.get(run.runId) ?? null });
+    if (!uuid) return;
+    let needsCheck: ChildAsk | undefined;
+    for (const [runId, requests] of childRequests) {
+      for (const id of requests.keys()) {
+        const state = currentAskState(runId, id);
+        if (state === "owed") return { runId, id, check: false };
+        if (state === "check") needsCheck ??= { runId, id, check: true };
+      }
     }
-    for (const record of provenance.values()) {
-      if (!candidates.has(record.runId)) candidates.set(record.runId, { run: null, record });
-    }
-    for (const candidate of candidates.values()) {
-      const bound = candidate.run?.sessionUuid ?? candidate.record?.sessionUuid ?? "";
-      if (bound.length > 0 && uuid.length > 0 && bound !== uuid) continue; // foreign session
-      // An unbound row cannot be attributed: undeterminable, so treat as dead.
-      if (bound.length === 0) continue;
-      if (uuid.length === 0) continue; // cannot bind at all: undeterminable
-      // A terminal TOMBSTONE retires the run even if no disk state is readable.
-      if (candidate.run?.terminal === true) continue;
-      const asyncDir = candidate.run?.asyncDir ?? candidate.record?.asyncDir ?? null;
-      // No async dir to inspect means the state cannot be determined: dead.
-      if (asyncDir === null) continue;
-      const state = readChildStatusState(asyncDir);
-      // Unreadable/missing/absent `status.json` cannot be determined: dead. A
-      // child whose artifacts are gone has no observable process to wait for.
-      if (state === null) continue;
-      if (childStatusClosed(state)) continue;
-      // POSITIVE evidence of life: the child demonstrably occupies the session,
-      // so we must not nudge into it.
-      return false;
-    }
-    return true;
+    return needsCheck;
   };
 
-  /** Read a child's `status.json` state through the same seam as the WAIT paths. */
-  const readChildStatusState = (asyncDir: string): string | null => {
-    const status = readJsonArtifact(join(asyncDir, "status.json"), readFile);
-    if (status === null) return null;
-    return typeof status.state === "string" && status.state.length > 0 ? status.state : null;
+  /** A candidate for bounded verification, not proof that a child can wake us. */
+  const pendingChildWake = (ctx: SupervisorContext): WakeProof | null => {
+    const identity = sessionIdentity(ctx);
+    for (const id of provenance.keys()) {
+      // Exit can precede this boundary. A terminal record gets a bounded
+      // delivery grace period, never current-owner verification.
+      if (!unavailableChildWakes.has(id) && provenanceBelongsToSession(provenance, id, identity, true)) {
+        return { kind: "subagent", id, event: "completion" };
+      }
+    }
+    return null;
   };
 
-  /**
-   * Send ONE static continue-nudge when the session is genuinely idle with
-   * unfinished declared work.
-   *
-   * This is the WHOLE feature. Every gate is a plain early return, and the only
-   * state it touches is the cooldown marker - there is no attempt ledger, no
-   * generation fence, no per-run verification, and no boundary draft. The nudge
-   * is idempotent by construction, so duplicates are acceptable by design.
-   *
-   * Returns whether the nudge was actually SENT (a nonthrowing
-   * `sendUserMessage` submission). The settlement uses that outcome as its
-   * policy boundary: continue automatically if we can, otherwise ask for
-   * attention. Returning the action's own outcome is deliberate - duplicating
-   * the eligibility conditions into a second predicate is how the two drift
-   * apart. Note that a gate declining (including the cooldown) returns `false`,
-   * so the ordinary notification still fires when nothing was auto-continued.
-   */
-  const maybeNudgeIdleContinue = (ctx: SupervisorContext, status: DeclaredStatus): boolean => {
-    if (continuationDisabled) return false; // PI_MAX_CONTINUATIONS=0 disables entirely
-    if (userStopLatched) return false; // a user stop outranks any automatic nudge
-    if (!isIdle(ctx)) return false; // nothing will happen unless we interact
-    // "Real idle" also requires that no child is still running. A live subagent
-    // means work IS happening, so nudging here would inject a message into a
-    // session that is already busy - the reported defect.
-    if (!subagentsKnownIdle(ctx)) return false;
-    if (IDLE_NUDGE_EXCLUDED_STATUSES.has(status)) return false; // DONE/BLOCKED/FAILED/unknown
-    if (typeof api.sendUserMessage !== "function") return false; // fail closed: no send surface
+  /** Last resort at actual settlement, never alongside queued work or a wake owner. */
+  const maybeNudgeIdleContinue = (event: unknown, ctx: SupervisorContext, prompt: string): boolean => {
+    if (continuationDisabled || userStopLatched || !isIdle(ctx) || !api.sendMessage) return false;
     const session = sessionIdentity(ctx);
     const sentAt = now();
     if (session.length > 0 && session === idleNudgeSession && sentAt - lastIdleNudgeAt < IDLE_NUDGE_COOLDOWN_MS) {
       return false; // cooldown: a nudge was already sent recently for THIS session
     }
-    let sent = false;
-    try {
-      api.sendUserMessage(IDLE_CONTINUE_PROMPT, { deliverAs: "followUp" });
-      sent = true;
-    } catch {
-      // A synchronous refusal is observable here. `sent` stays false so the
-      // settlement still asks for attention - a refused send is NOT an
-      // auto-continuation. The cooldown is recorded regardless so a refusing
-      // host is not hammered once per settlement.
-    }
+    const sent = sendRecovery(event, ctx, prompt, "idle");
     lastIdleNudgeAt = sentAt;
     idleNudgeSession = session;
     if (typeof api.appendEntry === "function") {
@@ -1888,168 +2040,54 @@ export function registerSessionSupervisor(
     return sent;
   };
 
-  // --- WAIT verification ---------------------------------------------------
-  // A completed WAIT defers notification through one bounded window. Silence is
-  // granted only by CURRENT-OWNER proof; every other outcome notifies exactly
-  // once. The window is NONBLOCKING - `agent_settled` must return promptly so
-  // Pi's own deferred wake actions are not delayed by our check.
-  //
-  // Two timers exist and they are distinct:
-  //   waitTimer    - the short bounded verification window above.
-  //   recheckTimer - a SINGLE observational recheck of an already-verified
-  //                  owner, which re-fires the unverified notice if the owner
-  //                  has since died. Never a verification of its own.
-  let waitEpoch = 0;
-  let waitTimer: unknown = null;
-  // CORR10/NEW-2: the deferred re-ask armed when the peer bridge answers
-  // `no_active_session` (not yet initialised). Tracked here so every lifecycle
-  // path can cancel it alongside the other WAIT artifacts.
-  let waitRetryTimer: unknown = null;
-  let recheckTimer: unknown = null;
-  // The exact run a VERIFIED WAIT is currently trusting, so a recheck can ask
-  // about the same run. Cleared whenever the wait is superseded.
-  let recheckRunId: string | null = null;
-  // R6-2: the settle event of the WAIT currently being trusted. A terminal
-  // observation arriving AFTER verification must be able to end silent waiting,
-  // which means it needs the same `event` the recheck would notify with.
-  let recheckEvent: unknown = null;
+  // One watchdog per parent wait, not a model-scheduled task per child. New
+  // activity or replacement invalidates its timers AND its correlated RPC reply.
+  let childWatch: { runId?: string; cancel: () => void; terminal: () => void } | null = null;
   let rpcRequestSeq = 0;
-  // C4: a PER-VERIFICATION generation. `waitEpoch` alone is advanced only by
-  // input/navigation/replacement/shutdown, so starting WAIT B does NOT
-  // invalidate WAIT A's in-flight callback: A's late reply would still satisfy
-  // the shared `waitEpoch` guard, cancel the timer now belonging to B, and
-  // leave B silent forever. This token is advanced at the START of every
-  // verification so a callback from a superseded verification is a no-op.
-  let waitGeneration = 0;
-  // C5: the live RPC cancellation handles. Cancelling an unanswered request's
-  // TIMER is not enough - the listener is only freed by these handles, so
-  // lifecycle cleanup must be able to reach them.
-  let waitRequestCancel: (() => void) | null = null;
-  let recheckRequestCancel: (() => void) | null = null;
-  // F5: the recheck's SHORT expiry window. It is created inside the recheck
-  // timer's callback, so it was previously reachable only through that local
-  // closure - lifecycle cleanup could cancel the recheck timer itself while this
-  // one stayed pending until its deadline. Publishing it here makes it
-  // cancellable from `clearWaitArtifacts()` on EVERY exit path.
-  let recheckExpiryTimer: unknown = null;
-
-  /**
-   * Drop every in-flight WAIT artifact, including RPC listeners.
-   *
-   * C5: the previous implementation only nulled the TIMERS. An unanswered
-   * request's listener lives behind the handle returned by `askSubagentOwner`, 
-   * which was reachable exclusively from inside the expiry closure, so input,
-   * replacement, navigation, and shutdown all cancelled the timer while leaving
-   * the listener subscribed - one leaked listener per superseded WAIT, which 
-   * accumulates over exactly the multi-day operation this extension supports.
-   * Both handles are invoked here on EVERY exit path.
-   */
-  const clearWaitArtifacts = () => {
-    if (waitRequestCancel !== null) {
-      const cancel = waitRequestCancel;
-      waitRequestCancel = null;
-      try {
-        cancel();
-      } catch {
-        // best-effort only
-      }
+  const cancelWaitVerification = (cancelRecovery = true) => {
+    compactedChildRecovery = undefined;
+    if (cancelRecovery && pendingRecovery) {
+      cancelScheduled(pendingRecovery.timer);
+      pendingRecovery = undefined;
     }
-    if (recheckRequestCancel !== null) {
-      const cancel = recheckRequestCancel;
-      recheckRequestCancel = null;
-      try {
-        cancel();
-      } catch {
-        // best-effort only
-      }
-    }
-    if (waitTimer !== null) {
-      try {
-        cancelScheduled(waitTimer);
-      } catch {
-        // best-effort only
-      }
-      waitTimer = null;
-    }
-    // CORR10/NEW-2: a pending bridge-readiness retry is a WAIT artifact too; it
-    // must not survive an input/replacement/navigation/shutdown boundary.
-    if (waitRetryTimer !== null) {
-      try {
-        cancelScheduled(waitRetryTimer);
-      } catch {
-        // best-effort only
-      }
-      waitRetryTimer = null;
-    }
-    if (recheckTimer !== null) {
-      try {
-        cancelScheduled(recheckTimer);
-      } catch {
-        // best-effort only
-      }
-      recheckTimer = null;
-    }
-    // F5: the recheck's inner expiry window is cancelled here too. Without this,
-    // input/replacement/navigation/shutdown during an unanswered recheck left it
-    // pending until its deadline even though its RPC listener was freed.
-    if (recheckExpiryTimer !== null) {
-      try {
-        cancelScheduled(recheckExpiryTimer);
-      } catch {
-        // best-effort only
-      }
-      recheckExpiryTimer = null;
+    childWatch?.cancel();
+    childWatch = null;
+    currentOwnerRuns.clear();
+  };
+  /** A host send can be abandoned without a receipt or another settle. Observe once; never replay on expiry. */
+  const sendRecovery = (event: unknown, ctx: SupervisorContext, prompt: string | ChildAsk, kind: "child" | "idle" = "child"): boolean => {
+    if (pendingRecovery) return true;
+    if (continuationDisabled || userStopLatched || !isIdle(ctx) || !api.sendMessage) return false;
+    const ticket = mintLineageToken();
+    const timer = schedule(() => {
+      if (pendingRecovery?.ticket !== ticket) return;
+      pendingRecovery = undefined;
+      if (!isIdle(ctx) || hasPendingMessages(ctx)) return;
+      notify(event, kind === "child" ? "unverified-wait" : "attention");
+    }, WAIT_RECHECK_MS);
+    (timer as { unref?: () => void } | null)?.unref?.();
+    pendingRecovery = { ticket, timer }; // the message may arrive synchronously during the send
+    try {
+      sendBoundWake(kind, ticket, prompt);
+      return true;
+    } catch {
+      cancelScheduled(timer);
+      pendingRecovery = undefined;
+      return false;
     }
   };
-
-  /** Cancel any in-flight WAIT verification or recheck without notifying. */
-  const cancelWaitVerification = () => {
-    // Advance BOTH tokens: `waitEpoch` invalidates work across an input /
-    // replacement / navigation / shutdown boundary, and `waitGeneration`
-    // invalidates a superseded VERIFICATION even when the epoch is unchanged.
-    waitEpoch += 1;
-    waitGeneration += 1;
-    recheckRunId = null;
-    recheckEvent = null;
-    // R8-3: cancellation must ALSO retire cached owner evidence. Timers and RPC
-    // listeners are torn down here, but `currentOwnerRuns` was left intact, so a
-    // run that a completed verification had cached as live stayed "usable" for
-    // `verifiedWakeOwnerExists()` even after activity boundaries - suppressing
-    // decision repair on an ownership that was never re-checked. Dropping the
-    // cache forces the next WAIT/escalation to re-prove liveness from the bridge.
-    currentOwnerRuns = new Set<string>();
-    clearWaitArtifacts();
+  const resumeChildRecovery = (ctx: SupervisorContext) => {
+    const resume = compactedChildRecovery;
+    compactedChildRecovery = undefined;
+    if (!resume) return;
+    // pi-subagents can append a notice during manual compaction without a
+    // message_start. Its own post-compaction wake owns such a delivered result.
+    for (const entry of readSessionEntries(ctx.sessionManager)) observeChildDelivery(entry);
+    for (const message of projectedFromView(ctx)) observeChildDelivery(message);
+    resume(ctx);
   };
-
-  /**
-   * R6-2: retire a VERIFIED WAIT when its awaited run is observed terminal.
-   *
-   * A verified WAIT is trusted, and its recheck asks only whether the bridge
-   * still reports a live owner. Terminal evidence therefore used to be invisible
-   * to it: the run could stop, the bridge could still answer active, and silent
-   * waiting would persist on evidence this extension had already contradicted.
-   *
-   * This retires the trust: it cancels the recheck artifacts, drops the cached
-   * owner, and emits the UNVERIFIED notice so silent waiting actually ends. It is
-   * a no-op for any other run, so a terminal event about a sibling cannot disturb
-   * a different run's valid WAIT.
-   *
-   * Advancing `waitGeneration` is what makes the cancellation stick: the recheck
-   * in flight was bound to the previous generation and becomes a no-op.
-   */
-  const retireVerifiedWaitFor = (runId: string) => {
-    if (recheckRunId !== runId) return;
-    const event = recheckEvent;
-    // Drop the cached owner BEFORE notifying, so `verifiedWakeOwnerExists()`
-    // cannot keep suppressing decision repair on the strength of a run we have
-    // just watched stop.
-    rememberCurrentOwner(runId, false);
-    recheckRunId = null;
-    recheckEvent = null;
-    // Invalidate any in-flight verification/recheck bound to this trust.
-    waitGeneration += 1;
-    clearWaitArtifacts();
-    if (event !== undefined) notify(event, "unverified-wait");
+  const retireVerifiedWaitFor = (id: string) => {
+    if (childWatch?.runId === id) childWatch.terminal();
   };
 
   /**
@@ -2129,235 +2167,101 @@ export function registerSessionSupervisor(
     };
   };
 
-  /**
-   * Decide whether a completed WAIT has proven its wake path.
-   *
-   * Defer at most one window; expire into the unverified notice. The epoch guard
-   * makes a stale reply a no-op after new input, session replacement, or
-   * shutdown, so a resumed session is never silenced by an old check.
-   *
-   * PROOF STANDARD: a subagent WAIT survives ONLY on fresh correlated
-   * current-owner evidence from the live RPC bridge. An observed START is NOT
-   * proof (it attests PAST existence, not CURRENT liveness), a cached ledger row
-   * is NOT proof, and an old "verified" flag does not exist. Absent, malformed,
-   * terminal, foreign, or unreachable evidence all fall through to the notice.
-   */
-  const verifyWait = (event: unknown, ctx: SupervisorContext, proof: WakeProof | null, provenance: ProvenanceIndex) => {
-    const epoch = waitEpoch;
-    // C4: capture THIS verification's generation and advance it immediately, so
-    // starting this verification invalidates every callback belonging to the
-    // previous one even when `waitEpoch` is unchanged (a second WAIT with no
-    // intervening input/navigation). A late reply from the superseded
-    // verification therefore fails BOTH guards below and cannot cancel this
-    // verification's timer nor arm a recheck on its behalf.
-    waitGeneration += 1;
-    const generation = waitGeneration;
-    const stillCurrent = () => epoch === waitEpoch && generation === waitGeneration;
-    const settleUnverified = () => {
-      if (!stillCurrent()) return;
-      notify(event, "unverified-wait");
+  /** Verify current ownership, then keep one observational check armed. Never launch a child. */
+  const verifyWait = (event: unknown, ctx: SupervisorContext, proof: WakeProof | null, records: ProvenanceIndex) => {
+    cancelWaitVerification();
+    const runId = proof?.id;
+    const timers = new Set<unknown>();
+    let awaitingDelivery = false;
+    let release: (() => void) | undefined;
+    let retries = WAIT_BRIDGE_NOT_READY_RETRIES;
+    const cancel = () => {
+      release?.();
+      release = undefined;
+      for (const timer of timers) cancelScheduled(timer);
+      timers.clear();
     };
-
-    // A NEW verification must not inherit the PREVIOUS one's state. `recheckRunId`
-    // is set when a WAIT is verified and cleared when it is not; if a second WAIT
-    // names the SAME run with no intervening input/session reset, a stale
-    // `recheckRunId` would otherwise make this new check look already-verified
-    // and suppress its expiry forever. Clear the prior verification identity and
-    // ALL prior artifacts (timers AND RPC listeners) so every WAIT is judged on
-    // its OWN fresh evidence.
-    recheckRunId = null;
-    clearWaitArtifacts();
-
-    // No named wake path: nothing can be proven, so this is unverified on its
-    // face. Still deferred through the window so a burst of settles cannot emit
-    // more than one notice.
-    if (proof === null) {
-      waitTimer = schedule(settleUnverified, WAIT_VERIFICATION_MS);
-      return;
-    }
-
-    const identity = sessionIdentity(ctx);
-
-    // A subagent WAIT: ask the live RPC bridge about the EXACT run. The reply is
-    // asynchronous, so the bound is enforced by a racing window timer rather
-    // than by blocking the settle.
-    //
-    // The expiry must NOT decide for itself whether the reply proved anything.
-    // It is a pure "no answer arrived in time" guard: a valid reply cancels it,
-    // and an absent/invalid reply leaves it to fire. Re-testing the proof at
-    // expiry with null inputs would always report "unproven" and notify even
-    // after a successful verification.
-    let answered = false;
-    // CORR10/NEW-2: how many times a `no_active_session` refusal may be deferred
-    // before it becomes decisive. Only the not-ready code is ever retried.
-    let bridgeRetriesLeft = WAIT_BRIDGE_NOT_READY_RETRIES;
-
-    const onReply = (reply: unknown, request: unknown) => {
-      // C4: a reply from a SUPERSEDED verification must be a complete no-op. It
-      // may not touch this verification's timer, arm a recheck, or notify.
-      if (!stillCurrent()) return;
-      // CORR10/NEW-2: a `no_active_session` refusal is a bridge-readiness signal,
-      // not evidence about the run. Defer and re-ask a bounded number of times so
-      // a restored, genuinely live WAIT is not falsely rejected merely because
-      // pi-subagents' bridge context is not yet set in the `-e` load order. The
-      // racing expiry keeps running throughout, so the deferral stays bounded.
-      if (bridgeRetriesLeft > 0 && rpcReplyIsBridgeNotReady(reply, request)) {
-        bridgeRetriesLeft -= 1;
-        // The old request is spent; free its listener and hold the answer open.
-        waitRequestCancel = null;
-        if (waitRetryTimer !== null) {
-          try {
-            cancelScheduled(waitRetryTimer);
-          } catch {
-            // best-effort only
-          }
-          waitRetryTimer = null;
-        }
-        waitRetryTimer = schedule(() => {
-          waitRetryTimer = null;
-          if (!stillCurrent()) return;
-          askBridge();
-        }, WAIT_BRIDGE_NOT_READY_RETRY_MS);
+    const later = (action: () => void, ms: number) => {
+      const timer = schedule(() => {
+        timers.delete(timer);
+        if (childWatch === watch) action();
+      }, ms);
+      // The watchdog observes a live host; it is not a reason to keep Pi running.
+      (timer as { unref?: () => void } | null)?.unref?.();
+      timers.add(timer);
+    };
+    const recover = (readyCtx: SupervisorContext) => {
+      if (hasPendingMessages(readyCtx)) return;
+      const replyDue = blockingChildRequest(readyCtx);
+      if (replyDue) {
+        if (!sendRecovery(event, readyCtx, replyDue)) notify(event);
         return;
       }
-      answered = true;
-      // The answer arrived: retire the racing expiry so it cannot notify over a
-      // successful verification, and release the request handle.
-      waitRequestCancel = null;
-      if (waitTimer !== null) {
-        try {
-          cancelScheduled(waitTimer);
-        } catch {
-          // best-effort only
-        }
-        waitTimer = null;
-      }
-      // Proven only by the exact full run id, alive, in this session. The
-      // provenance index is consulted so a run this session genuinely witnessed
-      // under the CURRENT request epoch corroborates ownership - it never
-      // substitutes for liveness.
-      const ownedHere = provenanceBelongsToSession(provenance, proof.id, identity);
-      const live = rpcReplyProvesCurrentOwner(reply, request, proof.id);
-      rememberCurrentOwner(proof.id, live);
-      if (ownedHere && live) {
-        scheduleRecheck(event, proof.id);
-        return;
+      if ((runId && unavailableChildWakes.get(runId) === "delivered") || hasScheduledWake(readyCtx)) return;
+      // Another observed run may still deliver for this objective. Check it
+      // rather than injecting a competing turn on the first stale START row.
+      const sibling = pendingChildWake(readyCtx);
+      if (sibling) return verifyWait(event, readyCtx, sibling, records);
+      if (!continuationDisabled && !userStopLatched && isTui(readyCtx) && typeof readyCtx.isIdle === "function") {
+        if (!isIdle(readyCtx)) return; // a running turn already owns reconciliation
+        if (sendRecovery(event, readyCtx, `[session-supervisor:child-wake] No child wake is confirmed. Do not resubmit or start a competing writer.\n\n${CONTINUATION_GUIDANCE}`)) return;
       }
       notify(event, "unverified-wait");
     };
-    // C5/NEW-2: publish the CURRENT handle so lifecycle cleanup (and a retry)
-    // can always free the live request's listener, not just the first one's.
-    const askBridge = () => {
-      waitRequestCancel = askSubagentOwner(proof.id, onReply);
+    const reconcile = () => {
+      cancelWaitVerification();
+      if (runId && records.has(runId) && unavailableChildWakes.get(runId) !== "delivered") {
+        unavailableChildWakes.set(runId, awaitingDelivery ? "retired" : "timeout");
+      }
+      // No settle is guaranteed after a manual compaction. The fenced reopen
+      // supplies its live context; no polling and no send while the host is closed.
+      if (compacting) compactedChildRecovery = recover;
+      else recover(ctx);
     };
-    askBridge();
-    // A reply that never arrives must still resolve to a notice. The guards
-    // prevent a late double-notify and a superseded verification's expiry. This
-    // is the OVERALL bound: it spans every retry attempt, so a bridge that never
-    // becomes ready still resolves to the unverified notice.
-    waitTimer = schedule(() => {
-      if (!stillCurrent()) return;
-      if (answered) return;
-      // Free the unanswered request's listener at expiry.
-      if (waitRequestCancel !== null) {
-        const cancel = waitRequestCancel;
-        waitRequestCancel = null;
-        cancel();
-      }
-      if (waitRetryTimer !== null) {
-        try {
-          cancelScheduled(waitRetryTimer);
-        } catch {
-          // best-effort only
-        }
-        waitRetryTimer = null;
-      }
-      // F4: an UNANSWERED fresh verification must retire any owner cached by a
-      // PREVIOUS verification of the same run. Leaving it cached would let
-      // `verifiedWakeOwnerExists()` keep suppressing decision repair on the
-      // strength of an owner we have just failed to re-confirm.
-      rememberCurrentOwner(proof.id, false);
-      settleUnverified();
-    }, WAIT_VERIFICATION_MS);
-  };
-
-  /**
-   * Arm ONE observational recheck for an already-verified owner.
-   *
-   * The recheck asks the same run again; if the bridge no longer reports it
-   * active, the unverified notice fires, so a child that died quietly cannot
-   * leave the run stalled forever. Exactly one timer exists per verified WAIT;
-   * a new verification cancels the prior one through `cancelWaitVerification`.
-   */
-  const scheduleRecheck = (event: unknown, runId: string) => {
-    const epoch = waitEpoch;
-    // C4: bind the recheck to the generation that produced it too. A recheck is
-    // only meaningful while the verification that scheduled it is still current;
-    // a superseded verification's recheck must not notify on the new one's
-    // behalf.
-    const generation = waitGeneration;
-    const stillCurrent = () => epoch === waitEpoch && generation === waitGeneration;
-    recheckRunId = runId;
-    recheckEvent = event;
-    if (recheckTimer !== null) {
-      try {
-        cancelScheduled(recheckTimer);
-      } catch {
-        // best-effort only
-      }
-      recheckTimer = null;
-    }
-    recheckTimer = schedule(() => {
-      recheckTimer = null;
-      if (!stillCurrent()) return;
-      // A recheck whose reply never arrives must ALSO notice: an owner that
-      // stopped answering is exactly the disappeared worker this recheck exists
-      // to catch. The expiry is a pure no-answer guard - a valid reply cancels
-      // it - rather than a proof re-test that always fails on null inputs.
+    // A stopped runner often precedes a normal asynchronous/batched notice.
+    // Revoke the owner immediately, but let the normal wake arrive first.
+    const terminal = () => {
+      if (awaitingDelivery) return;
+      awaitingDelivery = true;
+      if (runId) rememberCurrentOwner(runId, false);
+      cancel();
+      if (!isIdle(ctx) || typeof api.sendMessage !== "function") return reconcile();
+      later(reconcile, WAIT_RECHECK_MS);
+    };
+    const watch = { runId, cancel, terminal };
+    childWatch = watch;
+    const ask = () => {
+      if (!runId) return;
       let answered = false;
-      let expiry: unknown = null;
-      const cancelExpiry = askSubagentOwner(runId, (reply, request) => {
+      const dispose = askSubagentOwner(runId, (reply, request) => {
+        if (childWatch !== watch) return;
         answered = true;
-        // C5: this request is resolved; drop the published handle so cleanup
-        // does not double-cancel it.
-        recheckRequestCancel = null;
-        if (expiry !== null) {
-          try {
-            cancelScheduled(expiry);
-          } catch {
-            // best-effort only
-          }
-          expiry = null;
-          recheckExpiryTimer = null;
+        release = undefined;
+        if (rpcReplyIsBridgeNotReady(reply, request) && retries > 0) {
+          retries--;
+          later(ask, WAIT_BRIDGE_NOT_READY_RETRY_MS);
+          return;
         }
-        if (!stillCurrent()) return;
-        if (!rpcReplyProvesCurrentOwner(reply, request, runId)) {
-          recheckRunId = null;
-          // C6: a FAILED recheck must also retire the cached owner, otherwise
-          // `verifiedWakeOwnerExists()` can keep suppressing decision repair
-          // from a run we have just learned is not alive.
-          rememberCurrentOwner(runId, false);
-          notify(event, "unverified-wait");
+        cancel(); // retire the no-answer window, including any not-ready retry
+        if (!provenanceBelongsToSession(records, runId, sessionIdentity(ctx)) ||
+            !rpcReplyProvesCurrentOwner(reply, request, runId)) {
+          if (records.has(runId) && rpcReplyProvesExit(reply, request, runId)) terminal();
+          else reconcile(); // unknown now, eligible again after fresh activity
+          return;
         }
+        rememberCurrentOwner(runId, true);
+        unavailableChildWakes.delete(runId);
+        later(check, WAIT_RECHECK_MS);
       });
-      // C5: register the handle so lifecycle cleanup frees this listener even
-      // when the recheck timer itself is cancelled by supersession.
-      recheckRequestCancel = cancelExpiry;
-      expiry = schedule(() => {
-        recheckExpiryTimer = null;
-        if (!stillCurrent()) return;
-        if (answered) return;
-        // Free the unanswered request's listener at expiry.
-        recheckRequestCancel = null;
-        cancelExpiry();
-        recheckRunId = null;
-        rememberCurrentOwner(runId, false);
-        notify(event, "unverified-wait");
-      }, WAIT_VERIFICATION_MS);
-      // F5: publish the inner expiry timer as well, so cleanup between the
-      // recheck firing and its expiry can cancel it on every lifecycle path.
-      recheckExpiryTimer = expiry;
-    }, WAIT_RECHECK_MS);
+      if (!answered) release = dispose; // a synchronous reply may already have armed the next check
+    };
+    const check = () => {
+      retries = WAIT_BRIDGE_NOT_READY_RETRIES;
+      later(reconcile, WAIT_VERIFICATION_MS); // one bounded window across retries
+      ask();
+    };
+    if (runId && records.get(runId)?.terminal) terminal();
+    else check();
   };
 
   /**
@@ -2369,17 +2273,15 @@ export function registerSessionSupervisor(
    * request epoch, or an unknown run all fail closed. An empty session identity
    * can bind nothing, so it fails closed too.
    */
-  const provenanceBelongsToSession = (provenance: ProvenanceIndex, runId: string, identity: string): boolean => {
+  const provenanceBelongsToSession = (provenance: ProvenanceIndex, runId: string, identity: string, includeUndeliveredExit = false): boolean => {
     const uuid = sessionUuid(identity);
     if (uuid.length === 0) return false;
     const record = provenance.get(runId);
     if (record === undefined) return false;
     if (record.sessionUuid !== uuid) return false;
-    // PG4/AC-F2-2: a run this session watched reach a terminal state is
-    // POSITIVE proof the wake path is gone, so it can never corroborate a WAIT.
-    // This must be checked here (not by deleting the record) so the terminal
-    // rejection also holds for provenance restored by a reload.
-    if (record.terminal) return false;
+    // A terminal record cannot corroborate a live owner. The notifier may
+    // still be delivering its result; only delivery-grace callers include it.
+    if (record.terminal && !includeUndeliveredExit) return false;
     // R6-5/AC-F2-1: the run must be able to DELIVER an independent completion
     // wake to this parent. A workflow-awaited async child publishes to a
     // workflow-owned path and its completion is skipped by the notifier, so it
@@ -2538,254 +2440,108 @@ export function registerSessionSupervisor(
     return { verified: true, reason: "verified" };
   };
 
-  /**
-   * The whole behaviour: turn a declared status into (continue?, notify?).
-   *
-   * | declared            | continue | notify |
-   * |---------------------|----------|--------|
-   * | CONTINUE            | yes      | no     |
-   * | WAIT                | no       | no     |
-   * | DONE/BLOCKED/FAILED | no       | yes    |
-   * | unknown             | no       | yes    |
-   *
-   * There is no continuation allowance, so there is no budget row: a fresh,
-   * well-formed CONTINUE always produces a runnable continuation unless
-   * `PI_MAX_CONTINUATIONS=0` disables continuation outright.
-   *
-   * "notify when not sure": the last row is the default for everything this
-   * extension cannot establish, including a missing marker.
-   */
-  const handleBeforeSettle = (
-    event: unknown,
-    ctx: SupervisorContext,
-  ): SupervisorHandlerResult | void => {
+  /** Only the current assistant response may declare a stop. Notes never declare one. */
+  const decisionFor = (last: unknown, ctx: SupervisorContext) => {
+    const marker = readDeclaredMarker(last);
+    let stop = marker?.status === "done";
+    let repair: string | undefined;
+    let unverifiedUser = false;
+    let child: WakeProof | null = null;
+    if (marker?.status === "blocked") {
+      const declaration = parseBlockedDeclaration(marker.payload);
+      if (declaration.form === "user") {
+        const assessment = verifyUserEscalation(declaration, ctx, messageText(last));
+        stop = assessment.verified;
+        if (!stop) {
+          unverifiedUser = true;
+          repair = assessment.reason;
+          if (verifiedWakeOwnerExists(declaration, sessionIdentity(ctx))) {
+            child = { kind: "subagent", id: declaration.oracleRunId, event: "completion" };
+          }
+        }
+        return { marker, stop, repair, child, unverifiedUser };
+      } else if (declaration.form === "external") {
+        const owner = declaration.owner;
+        // Pi displays the first eight UUID digits. A role-labelled ID can reject
+        // a false stop, but only a current native record can nominate a wake.
+        const label = /^(?:(oracle|worker|planner|fixer)-)?([a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?)$/i.exec(owner);
+        const matches = label && !childBoundHere(owner) ? [...provenance.values()].filter(run =>
+          childBoundHere(run.runId) && (!label[1] || run.agent === label[1].toLowerCase()) &&
+          (run.runId === label[2].toLowerCase() || run.runId.startsWith(`${label[2].toLowerCase()}-`))) : [];
+        const id = childBoundHere(owner) ? owner : matches.length === 1 ? matches[0].runId : undefined;
+        stop = id === undefined && matches.length === 0 && !label?.[1];
+        if (id && provenanceBelongsToSession(provenance, id, sessionIdentity(ctx), true)) {
+          child = { kind: "subagent", id, event: "completion" };
+        }
+      } else if (declaration.form === "exhausted") {
+        stop = true;
+      } else {
+        repair = declaration.form === "invalid" ? "a malformed structured BLOCKED declaration" : "an unstructured BLOCKED declaration";
+      }
+    } else if (marker?.status === "continue" && humanWaitingLeadingClause(marker.payload)) {
+      repair = "a CONTINUE payload that leads with a human-waiting clause";
+    } else if (marker?.status === "wait") {
+      child = parseWakeProof(marker.payload); // compatibility: a claim, verified at settlement
+    }
+    if ((stop || (marker?.status === "blocked" && !repair)) && userQuestionLines(messageText(last)).length) {
+      stop = false;
+      child = null;
+      unverifiedUser = true;
+      repair = "a user question without a verified user dependency";
+    }
+    return { marker, stop, repair, child, unverifiedUser };
+  };
+
+  const turnDecision = (last: unknown, ctx: SupervisorContext) => {
+    const decision = decisionFor(last, ctx);
+    // An outstanding parent reply is ready work, not a completion wake. Preserve
+    // verified user stops and the contact-repair path for unsupported questions.
+    const replyDue = !decision.repair && !(decision.stop && decision.marker?.status === "blocked" &&
+      parseBlockedDeclaration(decision.marker.payload).form === "user") && blockingChildRequest(ctx);
+    const explicitWait = !replyDue && (decision.child || decision.marker?.status === "wait") &&
+      !(decision.child && unavailableChildWakes.has(decision.child.id));
+    return { ...decision, stop: decision.stop && !replyDue, replyDue, explicitWait };
+  };
+
+  const handleBeforeSettle = (event: unknown, ctx: SupervisorContext): SupervisorHandlerResult | void => {
     const boundary = event as AgentBeforeSettleLike | null;
     if (!isTui(ctx) || boundary === null || typeof boundary !== "object") return;
-    // Every boundary refreshes the ledger's notion of the active session, so a
-    // run observed without an explicit identity is attributed to THIS session
-    // and to THIS request's epoch.
     ledgerSession = sessionIdentity(ctx) || ledgerSession;
     noteSession(ctx);
-    // FEATURE 3: a boundary is a settlement point at which a CLAIMED occurrence
-    // may be reconciled against positive transcript evidence. There is no text
-    // command interface: reminders are created only through the registered tools.
-    reconcileAndArm();
-    // A parser failure while reading the boundary must degrade to the SAFE
-    // documented default - no bridge, notify the user - rather than throwing
-    // out of this handler. The marker is read here, BEFORE any bridge or
-    // notification is emitted; an uncaught throw would therefore produce
-    // NEITHER, and Pi would receive no continuation proposal while also
-    // emitting no notice. That is the silent-stop failure mode the objective
-    // forbids. Swallowing the error into "attention" keeps the meaning of every
-    // other failure in this handler: when the declaration cannot be
-    // established, the user is told.
-    let marker: DeclaredMarker | null;
+    const messages = boundary.context?.contextMessages;
+    if (Array.isArray(messages)) for (const message of messages) observeChildDelivery(message);
+    const last = Array.isArray(messages) ? lastProjectedMessage(messages, true) : undefined;
+    boundaryVeto = boundary.outcome !== "completed" || !Array.isArray(messages) || modelTurnState(messages) !== "completed";
+    if (boundary.outcome === "aborted") {
+      if (isCompactionAbort(ctx)) { compacting = true; return; }
+      latchUserStop();
+    }
+    let decision: ReturnType<typeof turnDecision>;
     try {
-      marker = markerForBoundary(boundary);
+      decision = turnDecision(last, ctx);
     } catch {
-      notify(event, "attention");
+      boundaryVeto = true;
+      notify(event); // Protocol/host failure, not an ordinary missing marker.
       return;
     }
-    const status = marker?.status ?? "unknown";
-    // `WAIT` is verified, not trusted. A completed WAIT never asks for
-    // continuation, but its silence is deferred to `agent_settled`, where the
-    // named wake path is proven. This handler therefore only declines to
-    // continue; it does not decide the notification.
-    if (status === "wait") return;
-
-    // --- Decision repair boundary -----------------------------------------
-    // An UNSUPPORTED stop - an unstructured BLOCKED, an invalid user proof, or
-    // a CONTINUE whose payload leads with a human-wait clause - is not a user
-    // contact. Before falling through to the ordinary notify path, offer a
-    // decision-repair bridge governed by the SAME continuation policy. A
-    // verified user escalation is handled below, where it earns the
-    // notification rather than a repair.
-    const declaration = status === "blocked" ? parseBlockedDeclaration(marker?.payload ?? "") : null;
-    const parentText = messageText(finalProjectedMessage(boundary));
-    const userEscalation =
-      declaration !== null && declaration.form === "user"
-        ? verifyUserEscalation(declaration, ctx, parentText)
-        : null;
-    const verifiedUserEscalation = userEscalation !== null && userEscalation.verified;
-
-    // The repair predicate. `external` BLOCKED is a supported nonhuman dependency
-    // and is NOT repaired (it notifies); a verified `user` escalation notifies;
-    // everything else with a marker is a candidate for repair when the boundary
-    // can carry a bridge and a slot remains.
-    const repairable =
-      marker !== null &&
-      !verifiedUserEscalation &&
-      (status !== "blocked" ||
-        declaration?.form === "unstructured" ||
-        declaration?.form === "invalid" ||
-        (declaration?.form === "user" && userEscalation !== null && !userEscalation.verified));
-    const humanWaitingContinue =
-      status === "continue" && marker !== null && humanWaitingLeadingClause(marker.payload);
-    const repairCandidate = (repairable && status === "blocked") || humanWaitingContinue;
-
-    // A verified automatic wake owner already owns the continuation: an observed
-    // run the declaration names is still pending in the ledger, so a premature
-    // BLOCKED must NOT spawn a second continuation while that child owns the
-    // A verified automatic wake owner already owns the continuation: an
-    // observed run the declaration names is still pending in the ledger, so a
-    // premature BLOCKED must NOT spawn a second continuation while that child
-    // owns the wake. This reuses the WAIT path's verified-wake-owner condition
-    // rather than inventing a parallel rule.
-    //
-    // When the OTHER owner is an extension handler that already asked Pi to
-    // continue, that is NOT a reason for this extension to stay silent: Pi
-    // computes `canContinue` from the committed context, and a bare
-    // `continue: true` carries no runnable message. Supplying the bridge here is
-    // what makes that continuation real (see `proposeContinuation`).
-    const wakeOwnerOwnsContinuation =
-      repairCandidate && verifiedWakeOwnerExists(declaration, sessionIdentity(ctx));
-
-    if (repairCandidate && wakeOwnerOwnsContinuation) {
-      notify(event);
+    const { marker, stop, repair, replyDue, explicitWait, unverifiedUser } = decision;
+    if (stop || userStopLatched || boundaryVeto) retireScheduledWakes(ctx, stop || userStopLatched);
+    const reminderSent = reconcileAndArm();
+    const attention = () => notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
+    if (boundaryVeto || userStopLatched || continuationDisabled || stop || wakeRequestClosed()) {
+      attention();
       return;
     }
-
-    // --- Continuation policy --------------------------------------------
-    // There is no cumulative allowance. A well-formed declaration proposes
-    // whenever the boundary permits it; the only vetoes are the boundary's own
-    // (outcome, missing draft array) and an operator disable.
-
-    // An unverified user escalation reports the DISTINCT unverified-escalation
-    // cause so the notice never implies the user owes an option selection.
-    const notifyCause = isUnverifiedEscalation(status, userEscalation, verifiedUserEscalation)
-      ? "unverified-escalation"
-      : "attention";
-
-    // Step (1): the boundary's own vetoes run over EVERY continuation, including
-    // decision repair. An operator disable and a non-completed outcome (aborted
-    // or error) each prohibit continuation for their own reason; repair is a
-    // continuation too, so letting it through would make `PI_MAX_CONTINUATIONS=0`
-    // disable only the ordinary path, and would repair an aborted or errored run.
-    if (continuationDisabled || boundary.outcome !== "completed") {
-      notify(event, notifyCause, markerProblemFor(finalProjectedMessage(boundary), marker));
-      return;
-    }
-
-    // Decision repair and ordinary CONTINUE share ONE proposal path so they can
-    // never drift. Repair is decided FIRST because a repairable declaration is by
-    // definition not an ordinary CONTINUE (`BLOCKED`, or a human-waiting
-    // CONTINUE): the ordinary-continue guard below would otherwise swallow it.
-    if (repairCandidate) {
-      const repaired = proposeContinuation(
-        boundary,
-        buildRepairEntry(repairReason(status, declaration, userEscalation)),
-      );
-      if (repaired === null) {
-        // A boundary with no draft array cannot carry the bridge entry.
-        notify(event, notifyCause, markerProblemFor(finalProjectedMessage(boundary), marker));
-        return;
-      }
-      return repaired;
-    }
-
-    if (marker === null || status !== "continue" || !canPropose(boundary)) {
-      // Everything else - including an absent or malformed marker - tells the
-      // user. "Notify when not sure."
-      notify(event, notifyCause, markerProblemFor(finalProjectedMessage(boundary), marker));
-      return;
-    }
-
-    // Ordinary CONTINUE. NOTE: `boundary.continue === true` is NOT a reason to
-    // bail out - another handler may have set the flag with no runnable message,
-    // and a later handler may set it after this one. Appending the bridge is what
-    // supplies `canContinue`; the flag is set alongside it for clarity.
-    const proposed = proposeContinuation(boundary, buildBridgeEntry(marker));
-    if (proposed === null) {
-      // A boundary with no draft array cannot carry the bridge entry, so the
-      // declaration cannot be acted on: notify rather than silently swallowing it.
-      notify(event, notifyCause, markerProblemFor(finalProjectedMessage(boundary), marker));
-      return;
-    }
-    return proposed;
+    if (hasQueuedOwnership(boundary) || hasPendingMessages(ctx) || reminderSent || pendingRecovery) return;
+    if (explicitWait) return; // `agent_settled` verifies or recovers the claim.
+    if (!replyDue && !repair && marker?.status !== "continue" && (hasScheduledWake(ctx) || pendingChildWake(ctx))) return;
+    const entry = replyDue ? { type: "custom_message" as const, ...boundWake("child", mintLineageToken(), replyDue) }
+      : { ...(repair ? buildRepairEntry(repair) : buildBridgeEntry(marker)), details: { session: currentSessionId, request: wakeRequest() } };
+    const proposal = proposeContinuation(boundary, entry);
+    if (proposal === null) attention(); // The host cannot carry a runnable draft.
+    else return proposal;
   };
 
-  /**
-   * The transcript reason for a repair bridge.
-   *
-   * Purely descriptive; it never changes what the bridge MEANS. An invalid user
-   * proof names the failed verification; an unstructured BLOCKED or a
-   * human-waiting CONTINUE names the marker itself.
-   */
-  const repairReason = (
-    status: DeclaredStatus,
-    declaration: BlockedDeclaration | null,
-    userEscalation: { verified: boolean; reason: string } | null,
-  ): string => {
-    if (status === "continue") return "a CONTINUE payload that leads with a human-waiting clause";
-    if (declaration === null) return "an unstructured BLOCKED declaration";
-    if (declaration.form === "user") {
-      return userEscalation !== null ? userEscalation.reason : "an unverified user escalation";
-    }
-    if (declaration.form === "invalid") return "a malformed structured BLOCKED declaration";
-    return "an unstructured BLOCKED declaration";
-  };
-
-  /**
-   * True when this settle should report the DISTINCT unverified-escalation
-   * cause: an attempted user escalation that did not verify. An `external
-   * BLOCKED`, an ordinary stop, and a verified user escalation all report the
-   * generic attention cause instead.
-   */
-  const isUnverifiedEscalation = (
-    status: DeclaredStatus,
-    userEscalation: { verified: boolean; reason: string } | null,
-    verified: boolean,
-  ): boolean => {
-    return status === "blocked" && userEscalation !== null && !verified;
-  };
-
-  /**
-   * True when a declared CONTINUE may actually be proposed to Pi.
-   *
-   * Only the boundary can veto: an aborted or errored run, a boundary that
-   * cannot carry entries, and an operator disable (`PI_MAX_CONTINUATIONS=0`)
-   * all prohibit continuation. There is deliberately NO cumulative allowance
-   * here - a well-formed CONTINUE on a completed boundary always proposes.
-   */
-  const canPropose = (boundary: AgentBeforeSettleLike): boolean => {
-    if (boundary.outcome !== "completed") return false;
-    return !continuationDisabled;
-  };
-
-  /**
-   * Step (3) of the continuation decision order: real queued messages own the
-   * next request.
-   *
-   * Pi's `_getPendingBoundaryMessages()` exposes `peekQueuedMessages() +
-   * _pendingCustomMessages` as `boundary.context.pendingMessages`, and Pi's
-   * `_runBeforeSettleBoundary` continues on `hasQueuedMessages()` regardless of
-   * any handler's flag. When that array is non-empty, the next request is
-   * already owned, so this handler must add NO bridge - otherwise its prompt is
-   * delivered on top of the queued work and the model answers a duplicated ask.
-   */
-  /**
-   * True when the pending array holds work that GENUINELY owns the next request.
-   *
-   * The pending array is NOT a reliable "another request is coming" signal. Pi
-   * builds it from `peekQueuedMessages()` PLUS `_pendingCustomMessages`
-   * (`agent-session.js:614`), and the latter holds context-only custom messages
-   * (submitted with `triggerTurn:false`) that are flushed into the model context
-   * WITHOUT driving a further turn. Pi's own continuation decision is
-   * `result.continue || agent.hasQueuedMessages()` (`agent-session.js:1464`), and
-   * `hasQueuedMessages()` covers ONLY the steering/follow-up queues - it excludes
-   * `_pendingCustomMessages`.
-   *
-   * Treating every pending entry as ownership therefore suppresses the bridge for
-   * a request Pi will NOT continue, which stops a valid CONTINUE silently - the
-   * exact failure this extension exists to prevent. Only a pending entry that
-   * represents real queued USER work may suppress the bridge; a context-only
-   * custom message is not such work.
-   *
-   * A custom message is recognized by the marker Pi itself puts on it
-   * (`customType`/`custom_message`), which is how these entries arrive on the
-   * pending array; everything else counts as genuine queued work, so the
-   * conservative default preserves the original duplicate-suppression intent.
-   */
   /**
    * True when the pending array POSITIVELY identifies genuine queued work.
    *
@@ -2835,32 +2591,15 @@ export function registerSessionSupervisor(
     // the queued work. Declining to add anything is the correct "no bridge".
     if (hasQueuedOwnership(boundary)) return undefined;
 
-    // Step (4): another handler already requested continuation AND its context is
-    // already runnable. Nothing needs supplying, so the continuation is left
-    // untouched rather than duplicated with a second bridge.
-    if (boundary.continue === true && boundary.context?.canContinue === true) return undefined;
+    // Pi checks the unfiltered journal. A producer reminder after a silent assistant
+    // can satisfy its check yet leave no runnable message after model-context filtering.
+    if (boundary.continue === true && boundary.context?.canContinue === true) {
+      const messages = boundary.context.contextMessages;
+      if (!Array.isArray(messages) || !isAssistantMessage(lastProjectedMessage(messages, false))) return undefined;
+    }
 
     if (!Array.isArray(boundary.entries)) return null;
     return { entries: [...boundary.entries, entry], continue: true };
-  };
-
-  /**
-   * Read the declared marker for this boundary.
-   *
-   * The projected final message is the authority; a final message with no text
-   * declares nothing. Walking backward would let an appended textless draft
-   * resurrect an OLDER declaration - a stale CONTINUE would restart work, and a
-   * stale WAIT would wrongly stay silent.
-   */
-  const markerForBoundary = (boundary: AgentBeforeSettleLike): DeclaredMarker | null => {
-    // Contract: only the FINAL projected message may declare. Walking backward
-    // would let an appended textless draft (custom entry, tool result, or a
-    // thinking-only assistant message) resurrect an OLDER declaration - a stale
-    // CONTINUE would restart work, and a stale WAIT would wrongly stay silent.
-    // A final message with no text simply declares nothing.
-    const last = finalProjectedMessage(boundary);
-    if (last === undefined) return null;
-    return readDeclaredMarker(last);
   };
 
   /**
@@ -2882,6 +2621,7 @@ export function registerSessionSupervisor(
   // reason. Returning `undefined` from `input` is required - Pi swallows the
   // user's prompt on `{action:"handled"}`.
   const handleSessionStart = (event: unknown, ctx: SupervisorContext) => {
+    boundaryVeto = false;
     // R9-3: a session_start opens a new session/verification epoch, so the
     // notification dedup must NOT carry over from the session that just ended.
     // Without this, a generic stop before the restart left `notified` set, and a
@@ -2889,12 +2629,8 @@ export function registerSessionSupervisor(
     // notice at all - the previous stop's notification swallowed it. Dedup still
     // holds WITHIN this new epoch (a burst of settles emits one notice).
     notified = false;
-    // R8-1: capture any OUTSTANDING WAIT obligation BEFORE cancelling its
-    // artifacts. `cancelWaitVerification()` tears down the timers/listeners, and
-    // for a same-session reload the obligation they represent is still owed: Pi
-    // emits ONLY `session_start` on reload (never a fresh `agent_settled`), so
-    // without re-establishing it the session would go silent with no
-    // verification, no notice, and no timer.
+    // Pi does not settle again on reload. Drop old listeners now, then restore
+    // any still-current wait below from the branch, not from the old timer.
     cancelWaitVerification();
     // FEATURE 3: a session start opens a new registration scope for the
     // scheduler. The transient fence is re-minted, this registration's timers
@@ -2912,11 +2648,11 @@ export function registerSessionSupervisor(
     // Activate the session: acquire ownership and load its snapshot. Claimed
     // occurrences are restored INERT.
     noteSession(ctx);
-    // SIMPLE IDLE AUTO-CONTINUE: observe raw interrupts for the user-stop latch,
-    // and restore the nudge cooldown only when this start CONTINUES the same
-    // session (a different scope inherits nothing). Both are best-effort.
-    bindTerminalAbortListener(ctx);
+    forgetInputs();
+    clearChildWakeState();
     userStopLatched = false;
+    compacting = false;
+    let restoredRequest = false;
     // Pi distinguishes WHY a session start fired
     // (`dist/core/extensions/types.d.ts:562-569`): `startup` | `reload` |
     // `new` | `resume` | `fork`. Only `reload`/`resume` continue the session
@@ -2987,7 +2723,11 @@ export function registerSessionSupervisor(
         // that path.
         const current = currentLineageGeneration(entries, currentRuntimeInstanceId());
         const latestGeneration = current?.generation ?? null;
-        if (current !== null && current.lineage !== LEGACY_NO_LINEAGE_SENTINEL) lineageToken = current.lineage;
+        if (current !== null && current.lineage !== LEGACY_NO_LINEAGE_SENTINEL) {
+          lineageToken = current.lineage;
+          observationEpoch = current.generation;
+          restoredRequest = true;
+        }
         for (const [runId, record] of restored) {
           // F3: restoring is a RE-EVALUATION, not a transfer of trust. A record is
           // admitted only when it was written by THIS runtime instance, so a
@@ -3027,49 +2767,52 @@ export function registerSessionSupervisor(
             deliveryCapable: record.deliveryCapable,
           });
         }
-        // Adopt the durable generation as the live one, so a run witnessed AFTER
-        // this reload is stamped with the SAME request generation and stays
-        // consistent with records already restored for this request.
-        if (latestGeneration !== null) observationEpoch = latestGeneration;
+        // Delivery receipts and launches must come from the same branch. The
+        // projection alone can omit a receipt before the compaction boundary.
+        if (restoredRequest) {
+          for (const raw of entries) {
+            const entry = asRecord(raw), data = asRecord(entry?.data);
+            if (entry?.type !== "custom" || data?.session !== currentSessionId || data.request !== wakeRequest()) continue;
+            if (entry.customType === INTERRUPTED_REQUEST) userStopLatched = true;
+            if (entry.customType === CLOSED_REQUEST) closedWakeRequest = wakeRequest();
+          }
+          if (!wakeRequestClosed()) restoreChildDeliveries(entries);
+        }
       }
     }
 
-    // R8-1: re-establish a carried WAIT obligation after a SAME-SESSION reload.
-    //
-    // A true reload RE-EVALUATES this module (`moduleCache:false`), so NO
-    // in-memory obligation can survive it - the probe models that by rebuilding
-    // the harness from persisted entries only. In-memory state therefore CANNOT
-    // satisfy this; the obligation must be re-derived from what actually
-    // persists: the RESTORED PROVENANCE (a run was witnessed) plus the projected
-    // final marker (the session still declares WAIT). Pi's reload path emits ONLY
-    // `session_start` - never a fresh `agent_settled` - so without this the
-    // reloaded session goes silent with no verification, no notice, no timer.
-    //
-    // Only `reload`/`resume` continue the session that was owed the wake; a
-    // `startup`/`new`/`fork` opens a different scope and inherits nothing. The
-    // marker is re-verified from scratch through `verifyWait`, which re-asks the
-    // live bridge (or re-arms the bounded window for an unprovable proof): this
-    // restores the OBLIGATION to verify, never a decision to stay silent.
-    //
-    // R9-1: re-verification is a TUI-ONLY EFFECT. `verifyWait` opens an RPC
-    // round-trip, arms a timer, and can emit an OSC notice - all of which are
-    // meaningless (and contaminating) in the print/rpc/json surfaces, where a
-    // session_start is never a user-visible terminal. Outside a TUI the
-    // verification is skipped ENTIRELY - not merely its notification - while the
-    // provenance restoration above still happens for a continuing session.
+    const messages = projectedFromView(ctx);
+    const last = lastProjectedMessage(messages, true);
+    let decision: ReturnType<typeof turnDecision> | undefined;
+    if (restoredRequest && !userStopLatched && !wakeRequestClosed()) {
+      for (const message of messages) observeChildDelivery(message);
+      decision = turnDecision(last, ctx);
+      if (decision.stop) closedWakeRequest = wakeRequest(); // branches recorded before closure entries existed
+    }
+    const turn = modelTurnState(messages);
+    const activeRequest = decision !== undefined && !decision.stop;
+    if (activeRequest) restoreScheduledChecks(ctx, turn);
+
+    // Reload is not a new request. Restore only a current, non-interrupted wake.
     if (continuesSameSession && isTui(ctx)) {
-      const messages = projectedFromView(ctx);
-      const marker = lastAssistantMarker(messages);
-      if (marker !== null && (marker.status ?? "") === "wait") {
-        verifyWait(event, ctx, parseWakeProof(marker.payload ?? ""), provenance);
-      }
-      // SIMPLE IDLE AUTO-CONTINUE: a continuing session resumes its nudge
-      // cooldown so a reload cannot immediately re-nudge; a fresh scope inherits
-      // nothing and permits a nudge immediately.
       restoreIdleNudgeCooldown(ctx);
+      if (!decision || !activeRequest || continuationDisabled || hasPendingMessages(ctx) || turn !== "completed") return;
+      if (decision.replyDue) {
+        if (isIdle(ctx) && !sendRecovery(event, ctx, decision.replyDue)) notify(event, "unverified-wait");
+        return;
+      }
+      if (!isAssistantMessage(last) || hasScheduledWake(ctx)) return;
+      const { marker } = decision;
+      const child = decision.child ?? ((!marker || marker.status === "unknown" || marker.status === "failed") ? pendingChildWake(ctx) : null);
+      if (child && !unavailableChildWakes.has(child.id) && provenanceBelongsToSession(provenance, child.id, sessionIdentity(ctx), true)) {
+        verifyWait(event, ctx, child, provenance);
+      }
     }
   };
   const handleSessionTree = () => {
+    forgetInputs();
+    retireScheduledWakes();
+    boundaryVeto = false;
     cancelWaitVerification();
     // Tree navigation lands on a DIFFERENT branch: provenance from the branch
     // left behind must never corroborate a WAIT on the branch entered.
@@ -3088,9 +2831,7 @@ export function registerSessionSupervisor(
    */
   const handleSessionShutdown = () => {
     cancelWaitVerification();
-    // SIMPLE IDLE AUTO-CONTINUE: drop the raw terminal observer and reset the
-    // cooldown so nothing leaks past the session it belonged to.
-    unbindTerminalAbortListener();
+    forgetInputs();
     userStopLatched = false;
     lastIdleNudgeAt = 0;
     idleNudgeSession = "";
@@ -3110,166 +2851,114 @@ export function registerSessionSupervisor(
     tasks = new Map();
   };
 
-  const resetForInput = (event: unknown, ctx: SupervisorContext) => {
-    notified = false;
-    // A new request supersedes any pending WAIT check: its notice would describe
-    // a turn the user has already moved past.
-    cancelWaitVerification();
-    // A synthetic wake the pi-subagents bridge delivers as a user message is NOT
-    // a new request: it must not disarm allowance or replace the epoch, or the
-    // very wake a verified WAIT is waiting for would itself cancel the wait.
-    // Only a genuine user/rpc request opens a new epoch.
-    const source = (event as { source?: unknown } | null)?.source;
-    const internalWake = source === "extension";
-    if (internalWake) {
-      // Preserve the observation scope; a wake continues the SAME request the
-      // WAIT was verified under. There is no allowance to revoke - continuation
-      // is intent under the current policy.
-      // preserved and provenance and the epoch stay intact.
-      const identity = sessionIdentity(ctx);
-      if (identity.length > 0) ledgerSession = identity;
-      noteSession(ctx);
-      return;
-    }
-    // A new request also opens a new observation epoch: runs witnessed for the
-    // PREVIOUS request must not underwrite a question in this one.
-    clearObservedRuns();
-    const identity = sessionIdentity(ctx);
-    if (identity.length > 0) ledgerSession = identity;
-    noteSession(ctx);
-    // `input` fires before later handlers can consume the input and before
-    // queued input is delivered, so it does not establish that a request was
-    // delivered: a genuine, non-steering request is intent under the current
-    // policy, which is all this handler needs to know.
-    const genuine = source === "interactive" || source === "rpc";
-    // A GENUINE new request releases the user-stop latch; an automatic nudge or
-    // an extension-origin wake is NOT genuine input and must NOT clear it.
-    if (genuine) userStopLatched = false;
+  const observeInput = (raw: unknown): SupervisorHandlerResult | void => {
+    const event = asRecord(raw);
+    if (event?.source !== "extension") notified = false;
+    if (typeof event?.text !== "string" || event.streamingBehavior || (event.images !== undefined && !Array.isArray(event.images))) return;
+    const source = event.source === "extension" ? "extension"
+      : event.source === "interactive" || event.source === "rpc" ? "human" : undefined;
+    if (!source) return;
+    // Preserve all preceding transforms and every attachment; the copy itself is
+    // the token, never an extra image, a hidden string, or a change to a command.
+    const images = [...(event.images ?? [])];
+    inputSources.set(images, source);
+    return { action: "transform", text: event.text, images };
   };
 
-  const handleBeforeAgentStart = (event: unknown, ctx: SupervisorContext) => {
-    // `before_agent_start` must NOT be load-bearing for the continuation. It is
-    // not guaranteed to fire between `input` and the delivered user message, and
-    // when it did not, a legitimate CONTINUE could arrive with the handshake
-    // unadvanced and stop silently. The delivered user `message_start` is what
-    // establishes that the request was consumed; this handler has nothing of its
-    // own to record.
-    // F5: a run that is demonstrably starting has no pending WAIT to verify.
-    // Any window/expiry/recheck artifact still armed here belongs to a turn the
-    // session has moved past, and leaving it armed would keep timers and RPC
-    // listeners alive across the activity boundary.
-    cancelWaitVerification();
-    return undefined;
+  const handleBeforeAgentStart = (raw: unknown) => {
+    const event = asRecord(raw);
+    const images = event?.messageType === "user" ? event.images : undefined;
+    startingInput = Array.isArray(images) ? inputSources.get(images) : undefined;
+    if (Array.isArray(images)) inputSources.delete(images);
+    // A stale bound wake may start an idle run. Its validation at message_start
+    // must precede any change to the replacement request's selection or watchdog.
+    if (event?.messageType === "custom") {
+      const message = asRecord(event.message);
+      if (message?.customType === BOUND_WAKE_TYPE || message?.customType === "subagent_supervisor_request" ||
+          message?.customType === "subagent-notify") return; // message_start checks exact ownership before changing wake state
+    }
+    // A run starts with this user message before the agent drains either queue.
+    // The next genuine delivery, not merely starting, ends the receipt watch.
+    clearWakeSelection();
+    boundaryVeto = false;
+    cancelWaitVerification(false);
   };
 
   const handleMessageStart = (event: unknown, ctx: SupervisorContext) => {
     const message = (event as { message?: { role?: unknown } } | null)?.message;
+    if (observeTaskWake(message)) return;
+    if (message?.role === "toolResult") noteChildActivity();
+    if (observeChildDelivery(message, true)) {
+      resetReminderTurn();
+      cancelWaitVerification();
+      return;
+    }
     if (message?.role !== "user") return;
-    // FEATURE 3: a delivered (possibly injected) user message is delivered in the
-    // live session, so keep the scheduler's owner current before any timer fires.
     noteSession(ctx);
-    // F5: a delivered user message ends any pending WAIT window - the notice it
-    // might emit would describe a turn the user has already replaced. Cancel it
-    // (timers AND RPC listeners) here as well as at `input`, because `input` is
-    // not guaranteed to precede delivery.
+    ledgerSession = sessionIdentity(ctx) || ledgerSession;
+    const source = startingInput;
+    startingInput = undefined;
+    // A bare user message from Pi's streaming queues has no source token. It can
+    // replace the objective but cannot claim old authority or undo an interruption.
+    if (source !== "extension" || (wakeRequestClosed() && !userStopLatched)) {
+      retireScheduledWakes(ctx);
+      if (source === "human") userStopLatched = false;
+      clearObservedRuns();
+    }
+    boundaryVeto = false;
+    notified = false;
+    resetReminderTurn();
     cancelWaitVerification();
   };
 
   const handleSettled = (event: unknown, ctx: SupervisorContext) => {
-    // FEATURE 3: a settlement is a point at which a CLAIMED occurrence may be
-    // reconciled against positive transcript evidence, and any UNCLAIMED due
-    // reminder may be submitted. This runs before the TUI-only notification path
-    // so it happens in every surface that can receive an injected turn.
     noteSession(ctx);
-    // The compaction window is genuinely closed once a settlement arrives - the
-    // send-ready boundary. Clearing it here (a settle that did not follow a
-    // terminal compaction event is a harmless no-op) lets a retained due reminder
-    // be submitted by the reconciliation arm below.
+    const aborted = (event as { aborted?: boolean } | null)?.aborted === true;
+    if (aborted && isCompactionAbort(ctx)) {
+      compacting = true; // even a preparation failure emits session_compact_failed
+      return;
+    }
     compacting = false;
-    reconcileAndArm();
-    if (!isTui(ctx)) return;
+    if (!isTui(ctx)) {
+      reconcileAndArm(); // Generic reminders also run on noninteractive surfaces.
+      return;
+    }
     ledgerSession = sessionIdentity(ctx) || ledgerSession;
-    // A settle is when the user-visible outcome is decided. A WAIT suppresses
-    // nothing on its own: it opens a bounded verification window, and silence
-    // must be earned by proof of the named wake path. Every other outcome - an
-    // absent marker, a malformed one, a stale one - notifies. A BLOCKED user
-    // escalation, too, notifies only when its evidence verified at the boundary;
-    // the notification itself never re-derives the question.
     const messages = projectedFromView(ctx);
-    // The same defensive default as `handleBeforeSettle`: a parser failure while
-    // reading the settled marker must notify rather than throw. A thrown error
-    // here suppresses the notice the user needs, and a settlement is exactly the
-    // moment the user-visible outcome is decided.
-    let marker: DeclaredMarker | null;
+    for (const message of messages) observeChildDelivery(message);
+    const last = lastProjectedMessage(messages, true);
+    if (aborted) latchUserStop();
+    let decision: ReturnType<typeof turnDecision>;
     try {
-      marker = lastAssistantMarker(messages);
+      decision = turnDecision(last, ctx);
     } catch {
       cancelWaitVerification();
-      notify(event, "attention");
+      notify(event);
       return;
     }
-    const status = marker?.status ?? "unknown";
-    // R8-4: an explicitly ABORTED settlement must never earn silent waiting. The
-    // host sets `aborted` when the turn was interrupted rather than completed, so
-    // a projected WAIT is NOT corroborated evidence - it is an intent the host
-    // positively contradicts. Honouring it produced silent waiting AND an armed
-    // recheck on a turn that never completed. Treat the abort as an authoritative
-    // non-WAIT outcome: cancel any WAIT artifact and notify.
-    const aborted = (event as { aborted?: unknown } | null)?.aborted === true;
-    if (aborted) {
+    const { marker, stop, repair, replyDue, explicitWait, child, unverifiedUser } = decision;
+    const veto = boundaryVeto || aborted || userStopLatched || modelTurnState(messages) !== "completed";
+    // Pi is idle by now. Retire this turn's bookings before the pump can submit a due check.
+    if (stop || veto) retireScheduledWakes(ctx, stop || aborted || userStopLatched);
+    const reminderSent = reconcileAndArm();
+    boundaryVeto = false;
+    if (veto || stop || continuationDisabled || wakeRequestClosed()) {
       cancelWaitVerification();
-      notify(event, "attention");
-      return;
-    }
-    if (status === "wait") {
-      verifyWait(event, ctx, parseWakeProof(marker?.payload ?? ""), provenance);
-    } else if (status === "blocked") {
-      // PG7: a BLOCKED settlement is still a SETTLEMENT. Any WAIT artifact armed
-      // by an earlier turn belongs to that turn, not this one, so it is cancelled
-      // here exactly as on the DONE/unknown branch. Without this, an unanswered
-      // recheck followed by a BLOCKED settlement retained its expiry timer and
-      // RPC listener until their deadlines.
-      cancelWaitVerification();
-      const declaration = parseBlockedDeclaration(marker?.payload ?? "");
-      const parentText = messageText(messages[messages.length - 1]);
-      const userEscalation =
-        declaration.form === "user" ? verifyUserEscalation(declaration, ctx, parentText) : null;
-      notify(
-        event,
-        userEscalation !== null && !userEscalation.verified ? "unverified-escalation" : "attention",
-      );
     } else {
-      // F5: a NON-WAIT settlement carries no wake path to verify, so any WAIT
-      // artifact still armed belongs to an earlier turn. Cancel it here so its
-      // timers and listeners cannot outlive the settlement that superseded it.
+      if (pendingRecovery) return;
+      if (hasPendingMessages(ctx) || reminderSent) { cancelWaitVerification(); return; }
+      const mayPark = !replyDue && !repair && marker?.status !== "continue";
+      if (mayPark && hasScheduledWake(ctx)) { cancelWaitVerification(); return; }
+      const proof = explicitWait ? child : mayPark ? pendingChildWake(ctx) : null;
+      if (proof || explicitWait) {
+        verifyWait(event, ctx, proof, provenance);
+        return;
+      }
       cancelWaitVerification();
+      if (replyDue ? sendRecovery(event, ctx, replyDue)
+        : maybeNudgeIdleContinue(event, ctx, repair ? buildRepairEntry(repair).content : IDLE_CONTINUE_PROMPT)) return;
     }
-    // IDLE AUTO-CONTINUE, and the notification precedence it decides.
-    //
-    // The rule is `idle -> auto-continue ? no-notification : notification`: try
-    // to continue the work automatically, and only ask for attention when we did
-    // NOT. That is why the nudge is attempted BEFORE the ordinary notification
-    // and its outcome gates it - the notification is the fallback, not a
-    // parallel event.
-    //
-    // Scope matters: only the ORDINARY settlement attention is suppressed. The
-    // WAIT branch above is nudge-eligible too, but its notices are independent
-    // evidence about an unverified wake path (and may be emitted later by a
-    // verification/recheck callback), so they are deliberately untouched. A
-    // BLOCKED escalation is likewise a real escalation, never a fallback for a
-    // nudge.
-    //
-    // `notified` is consequently NOT consumed by a successful nudge, so any
-    // genuinely independent notice still lands exactly once. Every gate lives
-    // in `maybeNudgeIdleContinue`; this site only obeys its verdict.
-    const nudged = maybeNudgeIdleContinue(ctx, status);
-    if (!nudged && status !== "wait" && status !== "blocked") {
-      notify(
-        event,
-        "attention",
-        markerProblemFor(messages[messages.length - 1], marker),
-      );
-    }
+    notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
   };
 
   // Subscribe to the two observed-run topics ONCE. Doing it before the handler
@@ -3277,15 +2966,7 @@ export function registerSessionSupervisor(
   // emits, and doing it through the same `api` object keeps it authoritative.
   observeRunEvents();
 
-  /**
-   * Open the compaction window at `session_before_compact`.
-   *
-   * The host exposes no compaction predicate to extensions; the event PAIR is the
-   * only production-observable signal. The window stays OPEN across the awaited
-   * terminal compaction event (a send is still refused while the host awaits that
-   * emit), and is only reopened after the handler returns AND the host has
-   * cleared its own abort controller.
-   */
+  // Fence deferred callbacks from an earlier compaction window.
   let compactionGeneration = 0;
 
   /**
@@ -3331,22 +3012,17 @@ export function registerSessionSupervisor(
       }
       if (!idle) return; // retain: a real settlement or lifecycle reactivation reopens
       compacting = false;
-      reconcileAndArm();
+      if (!reconcileAndArm()) resumeChildRecovery(ctx);
     }, 0);
     return undefined;
   };
 
+  api.on("context", filterDeliveries);
   api.on("session_start", handleSessionStart);
   api.on("session_tree", handleSessionTree);
   api.on("session_shutdown", handleSessionShutdown);
-  // FEATURE 3: the compaction window. These events are the ONLY production-
-  // observable compaction signal available to an extension - there is no
-  // `isCompacting` on the API and `ctx.isIdle()` cannot distinguish compaction
-  // from streaming. `session_before_compact` opens the window (and advances the
-  // generation, so a deferred reopen from a superseded window cannot fire); the
-  // two TERMINAL events arm a fenced, macrotask-deferred reopen that requires a
-  // live idle predicate, so a throw or an abort can never leave the scheduler
-  // permanently believing compaction is on.
+  // A manual compaction interrupt can open the window before this event; Pi's
+  // terminal events defer reopening until idle, including preparation failures.
   api.on("session_before_compact", () => {
     compacting = true;
     compactionGeneration += 1;
@@ -3354,9 +3030,10 @@ export function registerSessionSupervisor(
   });
   api.on("session_compact", closeCompactionWindow);
   api.on("session_compact_failed", closeCompactionWindow);
-  api.on("input", resetForInput);
+  api.on("input", observeInput);
   api.on("before_agent_start", handleBeforeAgentStart);
   api.on("message_start", handleMessageStart);
+  api.on("tool_execution_start", observeChildCall);
   api.on("agent_before_settle", handleBeforeSettle);
   api.on("ui_prompt_start", handleAttention);
   api.on("agent_settled", handleSettled);
@@ -3395,23 +3072,6 @@ function readSessionEntries(view: ReadonlySessionView | undefined): unknown[] {
   } catch {
     return [];
   }
-}
-
-/**
- * The status declared by the FINAL projected message of a branch, if any.
- *
- * Notification events carry no projection of their own, so the branch comes from
- * the session view. Only the final message may declare, exactly as on the
- * boundary path: walking backward past a textless tail would let an older
- * declaration resurrect itself, so a stale WAIT would suppress notification for
- * a session that is genuinely idle, and a stale CONTINUE would misreport one.
- * A final message with no text declares nothing, which reads as "unknown" and
- * therefore notifies.
- */
-function lastAssistantMarker(messages: unknown[]): DeclaredMarker | null {
-  const last = messages[messages.length - 1];
-  if (last === undefined) return null;
-  return readDeclaredMarker(last);
 }
 
 /** Pi extension factory (default export). */

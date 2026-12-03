@@ -4,10 +4,9 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 /**
- * The five declared statuses, in the order the protocol lists them.
- *
- * `unknown` is not part of the grammar: it is the value this extension computes
- * when there is no usable marker, and it behaves like "tell the user".
+ * The reader also recognizes historical CONTINUE, WAIT and FAILED transcripts.
+ * Only DONE and a supported BLOCKED can end the current objective. `unknown`
+ * means no usable declaration; it does not ask the user to intervene.
  */
 export type DeclaredStatus = "continue" | "wait" | "done" | "blocked" | "failed" | "unknown";
 
@@ -100,14 +99,7 @@ export function sanitizeOscField(value: string): string {
   return value.replace(/[^\x20-\x7e]/g, "?");
 }
 
-/**
- * How long a completed WAIT may stay silent while its wake proof is checked.
- *
- * Bounded and short by design: this delays the notification, never the
- * continuation, and a wake path that has not reported in within this window is
- * unverified rather than assumed. One second is comfortably longer than an
- * in-process check and far shorter than a user would notice as latency.
- */
+/** Overall bound on one unanswered child-status query, including bridge-startup retries. */
 export const WAIT_VERIFICATION_MS = 1000;
 
 /**
@@ -130,10 +122,9 @@ export const WAIT_BRIDGE_NOT_READY_RETRY_MS = 200;
  * How long after a VERIFIED WAIT the owner is rechecked for liveness.
  *
  * Verification proves the owner is live NOW; it says nothing about the next
- * minute. One observational recheck confirms the same run is still active, and
- * a recheck that finds the owner gone fires the unverified notice instead of
- * leaving the run silently stalled. Long enough not to fire on ordinary
- * scheduling jitter, short enough to catch a child that died quietly.
+ * minute. Keep one watchdog armed at a time until normal parent activity or
+ * wake loss. After a terminal observation allow the same interval for Pi's
+ * asynchronous, possibly batched completion delivery before reconciling.
  */
 export const WAIT_RECHECK_MS = 60_000;
 
@@ -247,33 +238,12 @@ export interface SupervisorContext {
   sessionManager?: ReadonlySessionView;
   /** Host idle check; absent in minimal test contexts, so always optional. */
   isIdle?: () => boolean;
+  /** Queued steering/follow-up work already owns the next turn. */
+  hasPendingMessages?: () => boolean;
   /** Optional session identity, used to bind wake proof to THIS session. */
   sessionFile?: string;
   sessionId?: string;
-  /**
-   * Terminal UI surface, read ONLY to observe a raw interrupt for the idle
-   * auto-continue user-stop latch.
-   *
-   * Optional: a minimal host or a headless context simply exposes no
-   * `onTerminalInput`, so no interrupt can be observed. That fails CLOSED for
-   * abort precedence (the latch stays unset) - the cooldown still bounds
-   * nudging, so an unobservable interrupt can never wedge the feature.
-   */
-  ui?: {
-    onTerminalInput?: (handler: TerminalInputHandler) => unknown;
-  };
 };
-
-/**
- * The raw terminal-input handler shape the installed TUI exposes.
- *
- * `TerminalInputHandler = (data: string) => { consume?: boolean; data?: string }
- * | undefined`. Returning `undefined` leaves the input COMPLETELY untouched
- * (neither consumed nor rewritten), which is exactly what an OBSERVATIONAL
- * interrupt listener must do: this extension reads a subset of interrupt bytes
- * to set the user-stop latch and must never alter or swallow any input.
- */
-export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
 
 /** Minimal shape of `ReadonlySessionManager` this extension reads. */
 export interface ReadonlySessionView {
@@ -293,10 +263,14 @@ export interface ReadonlySessionView {
   getBranch?: (fromId?: string | null) => unknown[];
 }
 
-/** Result a boundary handler may return; `continue` requests one more request. */
+/** Boundary drafts and the per-call model context are separate Pi event results. */
 export interface SupervisorHandlerResult {
   entries?: unknown[];
   continue?: boolean;
+  messages?: unknown[];
+  action?: "transform";
+  text?: string;
+  images?: unknown[];
 }
 
 /** Minimal shape of the Pi extension API passed to the default factory. */
@@ -328,19 +302,11 @@ export interface SupervisorApi {
    * WAIT unverified - never silently verified.
    */
   appendEntry?: (customType: string, data?: unknown) => void;
-  /**
-   * Deliver a user message that drives a turn in THIS session.
-   *
-   * The scheduled-task dispatcher (FEATURE 3) fires through this, not through
-   * `sendMessage({triggerTurn:true})`: the confirmed real host surface is a
-   * plain text delivery. Optional so a minimal host or test API can omit it, in
-   * which case a due task simply does not inject.
-   *
-   * `deliverAs` maps to the host's `streamingBehavior`. It is declared because a
-   * send must carry a delivery mode while the session is streaming or compacting,
-   * or the host REJECTS it - see `pumpTask`.
-   */
+  /** Ordinary reminders can deliver a plain user message into this session. */
   sendUserMessage?: (text: string, options?: { deliverAs?: "steer" | "followUp" | "nextTurn" }) => unknown;
+  /** Custom wakes preserve their originating request in native message metadata. */
+  sendMessage?: (message: { customType: string; content: string; display: boolean; details: Record<string, unknown> },
+    options: { triggerTurn: boolean; deliverAs: "followUp" }) => unknown;
   /**
    * Register a tool. Optional: a host without it registers no scheduler tools, so
    * the scheduler stays inert (the safe degradation for a minimal host).

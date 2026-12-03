@@ -38,7 +38,7 @@ export interface DeclaredMarker {
  *   because that container's leaf is FENCED CODE rather than a paragraph.
  *
  * Everything else resolves to `unknown` (or null when no protocol line exists at
- * all), and the plugin answers "unknown" by NOTIFYING - never by continuing.
+ * all). Neither is a stop declaration; the supervisor decides how to continue.
  *
  * WHY A BLANK-LINE RULE AS THE PRIMARY DECISION: deciding whether a bare
  * line is top-level Markdown requires parsing arbitrary CommonMark containers
@@ -55,14 +55,13 @@ export interface DeclaredMarker {
  *     container's leaf is fenced code, in which case the line ENDS the
  *     container and is itself top-level.
  *
- * The residual cost is that a status line written inline directly beneath
- * PROSE does not declare. That loss is SAFE: the consequence is a notification
- * the user acts on, not an unwarranted automatic continuation.
+ * A status line written inline directly beneath prose does not declare. The
+ * supervisor may recover the turn, but never executes text from that line.
  */
 export const MARKER_PROBLEM_NOTICE: Record<NonNullable<DeclaredMarker["problem"]>, string> = {
   "empty-payload": "Marker ignored - put the payload on the SAME line as the status word",
   "unexpected-payload": "Marker ignored - STATUS:DONE must have no payload",
-  "unknown-status": "Marker ignored - use CONTINUE, WAIT, DONE, BLOCKED, or FAILED",
+  "unknown-status": "Marker ignored - only DONE or a supported BLOCKED stops the request",
   "ambiguous": "Marker ignored - conflicting STATUS declarations; emit one marker",
   "ineligible-line": "Marker ignored - use a final column-zero STATUS line after a blank line, outside quotes/code",
 };
@@ -71,20 +70,10 @@ export const MARKER_PROBLEM_NOTICE: Record<NonNullable<DeclaredMarker["problem"]
  * Diagnose rejected near-miss marker text without changing what the message
  * declares.
  *
- * WHY THIS EXISTS, AND WHY IT IS DIAGNOSTIC-ONLY: a status line one space off
- * column zero, or one whose payload wraps onto the next line, parses to `null`
- * exactly like a message that declares nothing. The extension still notifies in
- * both cases, but the notice read "session needs attention" and named no cause,
- * so a formatting near-miss was indistinguishable from an agent that simply
- * stopped. This recovers the cause for the NOTICE TEXT ONLY.
- *
- * Its result must never feed declaration, continuation, repair, or WAIT logic.
- * Acceptance is deliberately unchanged: a near-miss still stops. Making the
- * parser tolerant here was considered and rejected - normalizing leading
- * whitespace lets a list item's content (`- Example:` then an indented status)
- * declare, and looking back for a wrapped status promotes an example followed
- * by prose into a declaration. Neither is distinguishable locally, and both
- * would grant an unwarranted continuation.
+ * A misplaced or wrapped status may parse to `null`, just like ordinary prose.
+ * If recovery is unavailable, this explains the formatting problem in the
+ * notice. Its result never feeds declaration, continuation, repair or waiting:
+ * trimming indentation or accepting a wrapped line could promote an example.
  *
  * The window is the final two physical lines: the malformed status and the one
  * wrapped tail line that follows it. A longer wrapped tail keeps the generic
@@ -168,8 +157,7 @@ export function readDeclaredMarker(message: unknown): DeclaredMarker | null {
   if (declared === null) return null;
 
   // The SAME predicate the counting path used, so the two cannot disagree.
-  // An ineligible final line is reported as `unknown` rather than null so the
-  // plugin notifies instead of doing nothing.
+  // Keep the diagnostic for hosts where recovery is disabled or unavailable.
   if (!lineDeclares(lines, lastLine.index, structure)) {
     return { status: "unknown", payload: "", problem: "ineligible-line" };
   }

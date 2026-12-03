@@ -134,6 +134,17 @@ export function rpcReplyProvesCurrentOwner(reply: unknown, request: unknown, run
   return sawActive;
 }
 
+/** A transport failure, missing run or contradictory state is not evidence of exit. */
+export function rpcReplyProvesExit(reply: unknown, request: unknown, runId: string): boolean {
+  const env = correlatedStatusReply(reply, request);
+  const data = env?.success === true ? asRecord(env.data) : undefined;
+  if (!data) return false;
+  const details = asRecord(data.details);
+  if (runnerHasExited(details, runId)) return true;
+  const states = [...targetedStates(data, details, runId)];
+  return states.length > 0 && states.every(ownerStateIsTerminal);
+}
+
 /** Only `no_active_session` denotes a bridge still initializing; do not retry other failures. */
 export function rpcReplyIsBridgeNotReady(reply: unknown, request: unknown): boolean {
   const env = correlatedStatusReply(reply, request);

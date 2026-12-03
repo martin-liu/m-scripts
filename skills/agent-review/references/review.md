@@ -27,16 +27,30 @@ Run the permitted checks due for the requested coverage; distinguish a failed ch
 feedback was requested, provide eligible non-delivery assessment of the gaps or disclose what remains unassessed;
 never imply it ran. An affirmative readiness claim requires clear DELIVERY on the integrated candidate.
 
-Eligibility is recorded as reconciled facts, not a separate readiness label or approval.
-The parent supplies its complete criterion self-audit and prior resolutions. Oracle reads
-authoritative changed files and validation evidence directly, names exact missing checks
-for the parent and discloses execution ownership under shared policy.
+Oracle independently reads authoritative changed files and validation evidence, names missing
+checks and credits their execution owners. The parent's self-check is evidence, not a verdict.
 Read a changed file rather than request the same unchanged diff twice.
 
 ## Submission and preflight
 
-Use `ORACLE_ASSIGNMENT v2` plus this bound submission. Fill all fields, N/A only where
-inapplicable. Original instructions/sources/raw evidence precede parent conclusions.
+For every formal Review, bind `ORACLE_ASSIGNMENT v2` and copy the template below with its
+exact labels, sections and order. Fill every field; use N/A only where inapplicable. Fix an
+incomplete submission before launch. Use permitted evidence references instead of duplicating
+logs. Original instructions, sources and raw evidence precede parent conclusions. Keep historical
+submissions as dispatched; apply this template to new calls, including retries.
+
+The parent must personally compare each criterion with the current candidate and its permitted raw
+evidence before filling in `ALREADY VERIFIED`. A Worker's summary is not verification: inspect the
+output and credit the actual execution owner. Don't repeat a valid run for a parent signature. If due
+evidence is missing, run the missing focused check yourself when permitted and feasible; otherwise
+record the gap. Delivery still requires every due check to pass; design feedback does not.
+
+Group small units that serve the same end-to-end outcome into one Review on the integrated candidate.
+Keep unrelated outcomes, incompatible access limits and separately required assessments apart; split
+also when later work depends on an earlier decision. Carry forward every covered criterion, finding
+and spent dispatch. For authorized repairs, verify the whole correction batch before requesting another
+assessment. With no material change after a usable DELIVERY, do not redispatch it for reassurance;
+a terminal call with no usable result follows P21/R16.
 
 ```text
 REVIEW_SUBMISSION v2
@@ -44,6 +58,7 @@ Mode: DELIVERY | STATIC/DESIGN | BLOCKED_REVIEW
 Review contract: <exact accessible path + hash>
 Objective ID / goal revision:
 Unit ID / complete accepted end-to-end outcome:
+Covered work: <IDs or names of all included units/tasks and their criterion IDs>
 Review ID:
 Dispatch ordinal / complete prior dispatch history / recorded owner extension: <or N/A>
 Route:
@@ -64,38 +79,61 @@ RAW EVIDENCE AND LIMITS
 commands/inputs/exits/expected vs actual/raw output; contrary evidence and gaps;
 access/modality limits and parent-recorded media/corpus evidence>
 
+ALREADY VERIFIED
+| Criterion ID | Check and inputs | Expected | Observed | Status | Execution owner | Evidence inspected by parent |
+|---|---|---|---|---|---|---|
+| <ID> | <command or scenario> | <required result> | <actual result or gap and reason> | <PASS / FAIL / BLOCKED / NOT CHECKED> | <who ran or inspected; none if not performed> | <bound raw evidence ref, or none and why> |
+
 RECONCILED STATE
-<criterion self-audit with evidence/owner; integration/non-superseded results;
-pending work, defects, validation applicability and every mode-eligibility fact;
-material undecided questions; labelled parent interpretations are non-authoritative>
+<integration/non-superseded results; pending work, defects, validation applicability and every mode-eligibility fact;
+material undecided questions; labelled parent interpretations are non-authoritative.
+Given ALREADY VERIFIED, what would an independent review of this batch add now? If an authorized
+local check or fix would settle the question, start there. A due independent assessment needs no invented question.>
 
 COMPLETE PRIOR-FINDINGS BATCH
 <every raw prior result; each finding's requirement/action/disposition:
 corrected | rebutted | superseded | outstanding; evidence and supersession mapping;
+after a usable DELIVERY: material correction or rebuttal by finding ID and its ALREADY VERIFIED row;
 for every redispatch: defect-class mapping, equivalent in-scope paths/stages inspected,
 class-level corrections/rebuttals/checks and limits; when R15 applies: earlier correction
 failure, changed repair/validation mechanism, intended-path/disabled-feature controls>
 
 REQUEST
 Assess this exact current unit against authoritative criteria and independently
-judge its approach. Return all material findings, prior resolutions, decisions and
-ordered actions in one bound result. Parent interpretations do not bound the search.
+judge its approach. What should the parent do next, why, and what result would show it worked?
+Return the recommended course, all material findings, prior resolutions and decisions in
+one bound result. Parent interpretations do not bound the search.
 Do not approve future corrections or claim summaries were directly inspected.
 ```
 
 - **R6** Before call start, parent preflight checks fields, readable bindings, identity, history, pending work and structural/internal consistency; malformedness requires parsing, not semantic judgment. Settle safety/corpus/provenance dependencies before dispatch, not with a capped intake call.
-- **R7** For DELIVERY, finish accepted scope, whole corrections batch and integration before assessing the coherent unit; never dispatch per file, finding, diagnostic or generation. First establish the working intended end-to-end path and complete material acceptance, not fragment polish; an early irreversible/safety/design decision uses bounded Planning or the optional STATIC/DESIGN mode, not premature delivery Review. Independence concerns authorship, not model choice: parent self-review cannot supply independent delivery evidence.
+- **R7** For DELIVERY, finish accepted scope, whole corrections batch and integration before assessing the coherent unit; never dispatch per file, finding, diagnostic or generation. First establish the working intended end-to-end path and complete material acceptance, not fragment polish; an early irreversible/safety/design decision uses bounded Planning or the optional STATIC/DESIGN mode, not premature delivery Review. Independence concerns authorship, not model choice: parent self-review cannot supply independent delivery evidence. If a reviewer's proposed patch is materially used, assign the next DELIVERY to a fresh reviewer who did not author the repair.
 
 ## Result
 
 Return exactly one `oracle-review-result`, no verdict/approval line or scalar ballot.
-Allowed alternatives below are enums, not literal pipe strings.
+On every Review, recommend what to do next, why, and what observable result would show it worked.
+Use `nextActions` to group related fixes in execution order; make each step specific enough
+to assign and check without another consultation. A small candidate diff is useful when it
+explains the repair better than prose.
+If the cause is uncertain, distinguish observations from hypotheses: recommend the cheapest
+check that separates plausible causes and say what to do for each result. If no authorized
+remedy remains, name the condition that would unblock the unit instead of assigning infeasible work.
 
-```json
+Use this exact result fence and v2 JSON field structure in every mode, with no surrounding prose.
+Values below illustrate a finding; use the assigned bindings, applicable fields (R8–R10) and actual evidence.
+
+```oracle-review-result
 {
   "version": 2, "mode": "DELIVERY", "reviewId": "<assigned Review ID>",
   "unitId": "<assigned Unit ID>", "snapshotId": "<assigned Snapshot ID>",
   "reasonCodes": [],
+  "nextActions": [{
+    "kind": "remedy", "owner": "parent",
+    "instruction": "Look up the original job before retrying: a timeout can hide a successful submission. If it is still running, follow it instead of submitting a duplicate.",
+    "acceptancePredicate": "With the first job still running after a response timeout, process the retry; expect one submission and tracking of the original job.",
+    "findingIds": ["<unit>-F001"], "decisionIds": []
+  }],
   "preconditions": {"status": "MET", "evidenceRefs": []},
   "criteria": [{
     "id": "C1", "status": "not-satisfied", "evidenceRefs": [], "findingIds": ["<unit>-F001"]
@@ -103,23 +141,17 @@ Allowed alternatives below are enums, not literal pipe strings.
   "findings": [{
     "id": "<unit>-F001", "blocking": true, "criterionIds": ["C1"],
     "locations": [{"path": "<path>", "lineStart": 1, "lineEnd": 1}],
-    "defect": "<current-state failure>",
-    "evidenceRefs": ["<static proof or reproduction: expected vs observed>"],
+    "defect": "A retry submits a second job while the first is running, so the same request runs twice instead of once (C1).",
+    "evidenceRefs": ["<bound retry trace: two submissions, expected one>"],
     "requiredAction": {
-      "instruction": "<bounded remediation outcome>",
-      "acceptancePredicate": "<observable condition resolving this defect>"
+      "instruction": "Prevent a lost response from starting a duplicate job.",
+      "acceptancePredicate": "A lost response followed by retry while the original job is active produces no second submission."
     }
   }],
   "priorFindingResolutions": [],
   "coverage": {"inspectedRefs": [], "executionOwners": [], "limitations": []},
   "residualRisks": [],
-  "authorDecisionItems": [],
-  "nextActions": [{
-    "kind": "remedy", "owner": "parent",
-    "instruction": "<one coherent corrective batch>",
-    "acceptancePredicate": "<observable resolution>",
-    "findingIds": ["<unit>-F001"], "decisionIds": []
-  }]
+  "authorDecisionItems": []
 }
 ```
 
@@ -142,17 +174,23 @@ block when their evidence establishes material consequences; working normal flow
 not sufficient. Batch findings by shared cause and prioritize outcome/correctness blockers.
 
 For a blocking defect, cite the triggering condition, expected and actual behavior, and the
-consequence for the assigned criterion or invariant. If required proof is absent, name the
-missing check or evidence, not an unobserved defect. When a shared contract changes, trace it
+consequence for the assigned criterion or invariant. When a blocking defect survives a repair,
+show what the repair missed. If the permitted snapshot supports a small local fix, propose a
+copyable unified diff in `requiredAction.instruction`; otherwise give the smallest failing case.
+Use `acceptancePredicate` for the check and expected result, not a requirement to copy the diff.
+If required proof is absent, name the missing check or evidence, not an unobserved defect, and
+say how to obtain it. When a shared contract changes, trace it
 from its authoritative source to affected consumers within the permitted scope. One broken
 consumer demonstrates a failure; passing samples establish only the cases inspected. Record
 material coverage limits in `coverage.limitations`. A pre-existing failure still blocks if it
 defeats the named target. Attribute introduction or worsening to the change only with
 comparative evidence from the baseline or an equivalent source.
 
+When summarizing the Review, the parent leads with the recommended action and why; for an
+assessment-only request, report it without executing it. On clear DELIVERY, the next step is
+parent reconciliation, not repair; leave `nextActions` empty if there is nothing to cite.
 The parent records a reasoned accept/defer/reject disposition for optional advice; that advice
 neither obliges another repair cycle nor stales a clear assessment without product changes.
-Apply shared source-first intelligence and exact next steps even when criteria are satisfied.
 An out-of-scope or newly protected alternative is reported, never performed or assumed.
 An unmet-precondition result uses this same shape, with applicable fields and no fabricated
 inspection. A malformed result cannot be rescued by its actions.

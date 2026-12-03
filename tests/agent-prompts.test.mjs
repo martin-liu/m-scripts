@@ -30,7 +30,7 @@ const files = Object.fromEntries(Object.entries(paths).map(([k, p]) => [k, read(
 // The P/I/V guard set spans two references; tests below separately verify which actors load each.
 files.skill = files.execution + "\n" + files.coordination;
 const flat = (s) => s.replace(/\s+/g, " ").trim();
-const examples = (s) => [...s.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => JSON.parse(m[1]));
+const examples = (s) => [...s.matchAll(/^```(?:json|oracle-review-result)\n([\s\S]*?)\n```$/gm)].map((m) => JSON.parse(m[1]));
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const nonempty = (s) => assert.ok(typeof s === "string" && s.trim().length > 0);
 const keys = (o, required, optional = []) => {
@@ -252,6 +252,40 @@ test("Oracle's v2 handoff carries the finish line independently of route and Rev
   for (const key of ["po", "oo"]) assert.match(flat(files[key]), /acceptance target in `basis.intendedOutcome`/);
 });
 
+test("every formal Review uses the submission template with the parent's own verification", () => {
+  const template = files.review.match(/^```text\n(REVIEW_SUBMISSION v2\n[\s\S]*?)\n```$/m)[1];
+  assert.deepEqual(template.match(/^[A-Z][A-Z -]+$/gm), [
+    "SNAPSHOT BINDING", "CONTRACT AND CRITERIA", "RAW EVIDENCE AND LIMITS", "ALREADY VERIFIED",
+    "RECONCILED STATE", "COMPLETE PRIOR-FINDINGS BATCH", "REQUEST",
+  ]);
+  assert.match(template, /^ALREADY VERIFIED\n\| Criterion ID \| Check and inputs \| Expected \| Observed \| Status \| Execution owner \| Evidence inspected by parent \|$/m);
+  assert.match(template, /PASS \/ FAIL \/ BLOCKED \/ NOT CHECKED/);
+  const reflection = flat(template.split("\nRECONCILED STATE\n")[1].split("\nCOMPLETE PRIOR-FINDINGS BATCH\n")[0]);
+  assert.match(reflection, /Given ALREADY VERIFIED, what would an independent review of this batch add now\?/);
+  assert.match(reflection, /local check or fix would settle the question, start there\. A due independent assessment needs no invented question/);
+  const preflight = flat(files.review.split("## Submission and preflight")[1].split("## Result")[0]);
+  assert.match(preflight, /every formal Review[^.]*copy the template below[^.]*labels, sections and order/i);
+  assert.match(preflight, /personally compare[^.]*criterion[^.]*candidate[^.]*raw evidence/i);
+  assert.match(preflight, /Worker's summary is not verification[^.]*credit the actual execution owner/i);
+  assert.match(preflight, /run the missing focused check yourself when permitted and feasible/i);
+  assert.match(preflight, /Fix an incomplete submission before launch/i);
+  const records = [...files.review.matchAll(/^```oracle-review-result\n([\s\S]*?)\n```$/gm)];
+  assert.equal(records.length, 1);
+  const result = JSON.parse(records[0][1]);
+  review(result, result, ["C1"]);
+});
+
+test("Pi batches related small units and requires new evidence before repeating delivery Review", () => {
+  const template = files.review.split("REVIEW_SUBMISSION v2\n")[1].split("```\n")[0];
+  assert.match(template, /Covered work: <[^>]*IDs or names[^>]*>/);
+  assert.match(flat(template), /after a usable DELIVERY[^>]*material correction or rebuttal[^>]*ALREADY VERIFIED/);
+  const batch = flat(files.review.split("## Submission and preflight")[1].split("## Result")[0]);
+  assert.match(batch, /group small units[^.]*same end-to-end outcome[^.]*one Review/i);
+  assert.match(batch, /Keep unrelated outcomes, incompatible access limits and separately required assessments apart/i);
+  assert.match(batch, /no material change after a usable DELIVERY, do not redispatch it/i);
+  assert.match(flat(files.pp), /one Review for related small units[^.]*`ALREADY VERIFIED`/i);
+});
+
 test("intelligence rationale rejects ratification-only and anonymous advice", () => {
   const [, p] = examples(files.advisory);
   for (const mutate of [
@@ -343,6 +377,45 @@ test("Review findings distinguish impact, coverage and regression attribution", 
     ["only the cases inspected", "compatibility for every consumer"],
     ["only with comparative evidence", "even without comparative evidence"],
   ]) assert.throws(() => check(guidance.replace(before, after)), assert.AssertionError);
+});
+
+test("every Review gives the parent a reasoned next action, even when the cause is uncertain", () => {
+  const role = flat(files.po.split("- Review:")[1].split("- Input:")[0]);
+  const result = flat(files.review.split("## Result\n")[1].split("\n## IDs, correction and effort")[0]);
+  assert.match(role, /recommend what to do next and why/i, "guidance belongs in the Review lane, not just Planning");
+  assert.match(result, /On every Review, recommend what to do next, why, and what observable result/i, "initial and follow-up reviews both guide the parent");
+  assert.match(result, /Use `nextActions` to group related fixes in execution order/i);
+  assert.match(result, /distinguish observations from hypotheses[^.]*cheapest check[^.]*what to do for each result/i, "an uncertain cause needs a diagnostic decision, not a guessed fix");
+  assert.match(result, /If no authorized remedy remains[^.]*condition that would unblock the unit/i, "a blocked unit needs a resumption condition, not impossible instructions");
+  assert.match(result, /leads? with the recommended action and why[^.]*assessment-only[^.]*report it without executing it/i, "the parent conveys advice without expanding scope");
+  const [r] = examples(files.review);
+  assert.throws(() => review({ ...r, nextActions: [] }, r, ["C1"]), "findings alone aren't a deficient delivery handoff");
+});
+
+test("clear delivery needs no invented finding or follow-up repair", () => {
+  const [r] = examples(files.review);
+  const good = { ...r, findings: [], nextActions: [], criteria: [{ id: "C1", status: "satisfied", evidenceRefs: ["checked"], findingIds: [] }] };
+  review(good, good, ["C1"]);
+  assert.throws(() => review({ ...good, nextActions: [{ ...r.nextActions[0], kind: "reconcile" }] }, good, ["C1"]), "a made-up finding cannot justify an action");
+  assert.match(flat(files.review), /On clear DELIVERY[^.]*reconcil[^.]*not repair[^.]*leave `nextActions` empty if there is nothing to cite/i);
+});
+
+test("a recurring blocker yields a candidate diff or a failing case, not a prescribed implementation", () => {
+  const result = flat(files.review.split("## Result\n")[1].split("\n## IDs, correction and effort")[0]);
+  assert.match(result, /blocking defect survives a repair, show what the repair missed/i);
+  assert.match(result, /If the permitted snapshot supports a small local fix, [^.]*copyable unified diff in `requiredAction\.instruction`[^.]*otherwise give the smallest failing case/);
+  assert.match(result, /`acceptancePredicate`[^.]*check and expected result[^.]*not a requirement to copy the diff/);
+  assert.match(result, /missing check or evidence, not an unobserved defect[^.]*how to obtain it/);
+  assert.match(rule(files.review, "R7"), /reviewer's proposed patch is materially used[^.]*fresh reviewer who did not author the repair/);
+});
+
+test("Pi sends actionable Review pushback to Worker without a patch-only Review", () => {
+  const recovery = flat(files.coordination.split("## Pi parent: parallel work, long runs and recovery\n")[1].split("\n## Decisions and contact")[0]);
+  assert.match(recovery, /already-due whole-unit Review after a repair[^.]*candidate diff or failing case if the blocker persists/);
+  assert.match(recovery, /decisive check, dispatch the authorized correction batch to Worker now; don't request another Review for a diff/);
+  assert.match(recovery, /apply or adapt the candidate, make an equivalent repair, or rebut the finding with evidence from that check/);
+  assert.match(recovery, /If Oracle declines a diff and gives no usable check[^.]*test the original criterion or gather the missing evidence/);
+  assert.match(recovery, /refusal neither clears the finding nor exhausts recovery/);
 });
 
 test("review binding, batch references and conditional action legality bite", () => {
@@ -438,7 +511,7 @@ const guards = {
     X9: /^Reconcile the complete todo list on resume.*one designated Review-action todo stays open/,
     X10: /^Outcome is active\/delivered\/conclusively blocked\/unsuccessful.*Local results never replace Outcome.*Unsuccessful records genuinely exhausted proportionate materially distinct authorized recovery under X18\/X22, not a lifetime Review count, elapsed days, technical impossibility or lack of authorization/,
     X12: /^Iteration-only feedback needs no snapshot: report owner, inputs, command, exit and observed result in the Worker handback or conversation, not in the tracker\. It cannot discharge an acceptance check\..*for acceptance, assessment or reuse, bind revision, product snapshot, execution owner, expected\/actual, PASS\/FAIL\/BLOCKED.*material raw evidence/,
-    X14: /^Before ending an active root turn, reread the exact plan.*complete todo list.*automatic resume\. A completed turn, sprint or readiness report does not establish delivered Outcome; unfinished required work or its unresolved dependencies rule out DONE\.$/,
+    X14: /^Before ending an active root turn, reread the exact plan.*complete todo list.*confirmed live with an automatic wake under P22\. A completed turn, sprint or readiness report does not establish delivered Outcome; unfinished required work or its unresolved dependencies rule out DONE\.$/,
     X16: /^Batch consecutive sprints sharing contract, invariants or validation.*not sprint boundaries.*preserve dispatch\/finding history.*xdev has no hard lifetime delivery-Review cap; R16's ordinary Reviewed allowance does not apply\. Continue while meaningful in-scope progress or viable materially distinct authorized recovery remains\..*record criterion or defect-class improvement, decisive new evidence or a supported next recovery action against the original-outcome anchor.*Cosmetic edits, renamed findings, new snapshots, repeated commands and narrowed goals are not progress\..*A failed causal correction or recurring class requires root-cause analysis and a materially changed repair\/validation mechanism, not an unchanged retry\. Obtain or reuse grouped recovery Planning under I2 when that substantive strategy remains unsettled; then execute through the next coherent boundary without per-edit consultations\. No fresh Review of a usable assessment without required new correction\/evidence; optional advice creates no mandatory cycle\. A confirmed-terminal generation with no usable result may be replaced under X7 on the unchanged eligible candidate; retain history, not a duplicate judgment\.$/,
     X17: /^A last\/only sprint assessment serves final whole-state assessment.*every non-closure todo satisfied/,
     X18: /^Routine active recovery needs no closure assessment.*Negative\/blocked\/unsuccessful closure.*revision-bound Oracle assessment.*Before proposing unsuccessful settlement, record supported proportionate materially distinct recovery courses, their attempted results or evidence-backed exclusions and why no viable authorized recovery remains.*finish other ready authorized work\. Review count, elapsed days, context pressure or an unchanged failed attempt do not establish exhaustion\..*identify viable materially distinct recovery or missing premise evidence as CONTINUE_REQUIRED\. It cannot prescribe unchanged repetition, waive independent delivery assessment or infer technical impossibility\.$/,
@@ -446,7 +519,7 @@ const guards = {
     X20: /^Bind assessment to candidate ID\/revision\/proposed Outcome\/task\/generation.*Conclusions are advisory: CONTINUE_REQUIRED retains active and identifies concrete ready authorized progress\/recovery or missing settlement evidence, even after many Reviews/,
     X21: /^Atomic assessment integration.*N to N\+1.*Only a substantive premise-changing event/,
     X22: /^Delivered settlement satisfies every non-closure todo.*Unsuccessful settlement records genuinely exhausted proportionate materially distinct authorized recovery, attempted results\/evidence-backed exclusions, unresolved criteria\/findings and why no viable next recovery remains; a lifetime Review count alone never supports it\. It grants no waiver, contact or impossible-outcome claim.*exhausted-recovery basis, never falsely discharged/,
-    X23: /^At delivered candidate N only the designated assessment todo may remain open.*blocked\/unsuccessful candidates.*active Outcome permits no terminal user-facing claim.*Unsuccessful settlement reports unsuccessful non-delivery \(Pi STATUS:FAILED\), never DONE or an automatic user question/,
+    X23: /^At delivered candidate N only the designated assessment todo may remain open.*blocked\/unsuccessful candidates.*active Outcome permits no terminal user-facing claim.*Unsuccessful settlement reports unsuccessful non-delivery \(Pi STATUS:BLOCKED exhausted\), never DONE or an automatic user question/,
     X24: /^Awaiting_user is execution disposition, not Outcome.*does not permit contact/,
   },
 };
@@ -662,8 +735,8 @@ test('a covered unstarted effect is submitted once; a receipt or an unknown gran
     ['terminal receipt', /terminal result \(success or error\) without another lookup unless evidence conflicts or independent verification is due/i],
   ]) assert.match(exec, duty, condition);
   assert.match(files.coordination, /Integrate a usable recovery plan and take its first applicable action\./);
-  const failed = files.pp.split('\n').find(line => line.startsWith('| `STATUS:FAILED'));
-  assert.match(failed, /unsuccessful-settlement conditions hold; name the evidence and why no authorized recovery remains\. An unattempted check is pending, not failed/);
+  const exhausted = files.pp.split('\n').find(line => line.startsWith('| `STATUS:BLOCKED exhausted'));
+  assert.match(exhausted, /unsuccessful-settlement conditions hold; report non-delivery, the evidence and why no authorized recovery remains\. An unattempted check is pending, not failed/);
 });
 
 test("a missing optional Review can be replaced, but cannot spin on the same failure", () => {
@@ -1161,24 +1234,30 @@ test("Pi validation accountability preserves evidence reuse and required executi
   }
 });
 
-test("pi transport preserves exact payload semantics and diagram presentation", () => {
-  const s = flat(files.pp);
-  for (const marker of ["STATUS:CONTINUE <next step>", "STATUS:WAIT <pending event>",
+test("Pi teaches only genuine stop markers, not a required footer for unfinished work", () => {
+  const transport = files.pp.split("## Response transport\n")[1];
+  assert.deepEqual([...transport.matchAll(/^\| `(STATUS:[^`]+)` \|/gm)].map(m => m[1]), [
     "STATUS:DONE", "STATUS:BLOCKED user oracle=<run-id> dependency=<dependency-id> <description>",
-    "STATUS:BLOCKED external owner=<nonhuman-owner> <description>", "STATUS:FAILED <reason>"])
-    assert.ok(s.includes(marker));
-  for (const phrase of ["final line at column zero", "same physical line",
-    "launching unstarted work is CONTINUE, not WAIT", "start nothing else while waiting",
-    "Human replies require user BLOCKED", "PI_MAX_CONTINUATIONS=0", "Measure rendered width"])
-    assert.ok(s.includes(phrase));
+    "STATUS:BLOCKED external owner=<nonhuman-owner> <description>", "STATUS:BLOCKED exhausted <reason>",
+  ]);
+  for (const phrase of ["final line at column zero", "same physical line", "Human replies require user BLOCKED",
+    "PI_MAX_CONTINUATIONS=0", "Measure rendered width"]) assert.ok(transport.includes(phrase));
+  assert.match(transport, /missing or invalid stop marker continues the existing request/i);
+  assert.match(transport, /make the tool call or dispatch Worker in this turn instead of announcing it/i);
+  assert.match(transport, /your own Oracle or Worker.*internal wait, not an external blocker/i);
+  assert.match(transport, /other authorized work is ready, do it now/i);
+  assert.match(transport, /confirmed-live child with automatic wake remains.*at most one sentence.*without a marker or timer/);
+  assert.match(transport, /lost wake, reconcile the existing run and partial work; an unreachable writer is not a stopped writer/);
 });
 
-test("Pi books a delayed check for a remote run without a wake, not an immediate CONTINUE", () => {
+test("Pi books a scoped one-shot for a detached run, not for general stall prevention", () => {
   const transport = files.pp.split("## Response transport\n")[1];
-  assert.match(transport, /no automatic wake, call `schedule_task\(\{ id, prompt, delayMs \}\)` now/);
-  assert.match(transport, /`list_tasks` and reuse a matching `scheduled` reminder/);
-  assert.match(transport, /only the remote result remains[^\n]*`BLOCKED external`[^\n]*not CONTINUE/);
-  assert.match(transport, /rearm only if still pending/);
+  assert.match(transport, /no automatic wake, book one check at the next useful time/);
+  assert.match(transport, /only next action.*schedule_task\(\{ id, prompt, delayMs, waitForResult: true \}\).*end without a marker once confirmed/);
+  assert.match(transport, /`list_tasks`; reuse a matching one-shot with the same id and prompt/);
+  assert.match(transport, /check the existing run, never resubmit it.*rearm only if still pending/);
+  assert.match(transport, /Never schedule a just-in-case nudge/);
+  assert.match(rule(files.coordination, "P22"), /in Pi a confirmed one-shot check for a detached run that has no such event/);
 });
 
 test("a saved next action is recoverable, not a wake or evidence that a writer stopped", () => {

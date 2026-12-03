@@ -99,26 +99,30 @@ export function readTranscriptTail(path: string, maxBytes = TRANSCRIPT_TAIL_BYTE
   }
 }
 
-/** Index nonempty user text parts from one bounded tail. The caller matches
- * whole firing prompts against these, never substrings or assistant echoes.
- */
+/** Complete persisted rows; a bounded file tail can start inside a JSON line. */
+export function* transcriptRows(transcript: string | null): Generator<unknown> {
+  for (const line of transcript?.split("\n") ?? []) {
+    try { yield JSON.parse(line); } catch { /* not a complete row */ }
+  }
+}
+
+/** Exact text of a persisted user message, never a fragment or an echo. */
+export function deliveredUserText(entry: unknown): string | undefined {
+  const row = asRecord(entry);
+  if (row?.type !== "message") return;
+  const message = asRecord(row.message);
+  if (message?.role !== "user") return;
+  const content = message.content;
+  const part = Array.isArray(content) && content.length === 1 ? asRecord(content[0]) : undefined;
+  const text = typeof content === "string" ? content : part?.type === "text" ? part.text : undefined;
+  if (typeof text === "string" && text.length > 0) return text;
+}
+
 export function deliveredUserTexts(transcript: string | null): Set<string> {
   const texts = new Set<string>();
-  if (!transcript) return texts;
-  for (const line of transcript.split("\n")) {
-    if (!line) continue;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue; // the first row in a bounded tail may be incomplete
-    }
-    const message = asRecord(asRecord(entry)?.message);
-    if (message?.role !== "user" || !Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      const text = asRecord(part)?.text;
-      if (typeof text === "string" && text.length > 0) texts.add(text);
-    }
+  for (const entry of transcriptRows(transcript)) {
+    const text = deliveredUserText(entry);
+    if (text !== undefined) texts.add(text);
   }
   return texts;
 }

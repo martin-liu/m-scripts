@@ -1,16 +1,12 @@
-// Tests for the marker-declared session supervisor extension.
-//
-// The design under test has no classifier, no background-work liveness probe,
-// and no interrupt grammar: the model DECLARES its status on the final line of
-// its final assistant message, and the extension reads it synchronously. Every
-// assertion below therefore drives the real factory through `pi.on` and reads
-// the proposal or the OSC notification it produces.
+// Tests for the Pi session supervisor. Parser cases distinguish stop declarations
+// from examples; lifecycle cases drive the registered hooks to observe actual
+// continuation drafts, wake ownership, notifications and user-stop behavior.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync, rmSync, writeFileSync, chmodSync, appendFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync, realpathSync, rmSync, writeFileSync, chmodSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { delimiter, join, dirname } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -153,6 +149,9 @@ function makePi(exec) {
     sendUserMessage(text, options) {
       userMessages.push({ text, options });
       return undefined;
+    },
+    sendMessage(message, options) {
+      userMessages.push({ text: message.details?.prompt ?? message.content, message, options }); // attempt, not delivery
     },
     appendEntry(customType, data) {
       entries.push({ customType, data });
@@ -310,6 +309,7 @@ test("default factory registers every lifecycle handler via pi.on", () => {
       "agent_before_settle",
       "agent_settled",
       "before_agent_start",
+      "context",
       "input",
       "message_start",
       "session_before_compact",
@@ -318,6 +318,7 @@ test("default factory registers every lifecycle handler via pi.on", () => {
       "session_shutdown",
       "session_start",
       "session_tree",
+      "tool_execution_start",
       "ui_prompt_start",
     ],
   );
@@ -1467,7 +1468,7 @@ test("CORR37 A18: a FOUR-space fence after a quoted paragraph must NOT interrupt
     );
     const pi = armed();
     const proposal = await proposes(pi, [assistant(`> p\n>     ${delim}text\nSTATUS:CONTINUE p`)]);
-    assert.ok(proposal === null || proposal?.continue !== true, `${delim}: no proposal for the absorbed declaration`);
+    assert.ok(isGenericRecovery(proposal), `${delim}: do not act on the absorbed declaration`);
   }
 });
 
@@ -1616,31 +1617,26 @@ const DELIMS = [
   ["tilde", "~~~"],
 ];
 
-/** A real settle-time proposal (or null) for a text body, via the factory. */
-async function settleProposalFor(pi, text) {
-  const result = await proposes(pi, [assistant(text)]);
-  if (result === undefined || result === null) return null;
-  return { continue: result.continue, entries: (result.entries ?? []).length };
-}
-
-/** LIVE = `continue` marker AND a one-entry continuation proposal. */
+/** A legacy CONTINUE is live only when the bridge actually carries its declared step. */
 async function isLive(pi, text) {
   const marker = mod.readDeclaredMarker(assistant(text));
-  const proposal = await settleProposalFor(pi, text);
-  return (
-    marker?.status === "continue" &&
-    proposal !== null &&
-    proposal.continue === true &&
-    proposal.entries === 1
-  );
+  const proposal = await proposes(pi, [assistant(text)]);
+  return marker?.status === "continue" && proposal?.continue === true && proposal.entries.length === 1 &&
+    proposal.entries[0].content.includes(`STATUS:CONTINUE ${marker.payload}`);
 }
 
-/** EXCLUDED = no continuation proposal AND no `continue` marker. */
+/** An ignored marker is not a stop and contributes no instructions to the generic bridge. */
+function isGenericRecovery(proposal) {
+  const entry = proposal?.entries?.[0];
+  return proposal?.continue === true && proposal.entries.length === 1 &&
+    entry.type === "custom_message" && entry.customType === mod.BRIDGE_CUSTOM_TYPE &&
+    entry.display === false && entry.content === mod.buildBridgeEntry(null).content &&
+    !entry.content.includes("You declared:") && !entry.content.includes("example-step-only");
+}
+
 async function isExcluded(pi, text) {
-  const marker = mod.readDeclaredMarker(assistant(text));
-  const proposal = await settleProposalFor(pi, text);
-  const notContinue = marker === null || marker.status !== "continue";
-  return notContinue && proposal === null;
+  return mod.declaredStatusOf(assistant(text)) === "unknown" &&
+    isGenericRecovery(await proposes(pi, [assistant(text)]));
 }
 
 test("CORR30 A1: a fence opener after prose, an ATX heading, or a setext heading INTERRUPTS the paragraph (excluded)", async () => {
@@ -2134,12 +2130,7 @@ test("P7: a literal container prefix INSIDE an open fence never CLOSES it", asyn
     ],
   ];
   for (const [label, text] of cases) {
-    // The declaration is STILL inside the unterminated fence: it must never
-    // declare, so no continuation may be proposed.
-    assert.notEqual(mod.declaredStatusOf(assistant(text)), "continue", label);
-    const pi = armed();
-    const proposal = await proposes(pi, [assistant(text)]);
-    assert.ok(!proposal, `${label}: a fence-interior prefix must not propose`);
+    assert.ok(await isExcluded(armed(), text), `${label}: the fence does not supply a step`);
   }
 });
 
@@ -2200,7 +2191,7 @@ test("P9: a fence's enclosing CONTAINER identity and lifetime decide closure (bo
     ].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(quoted)), "unknown", `${label}: the quoted closer must close and the new top-level fence must swallow the line`);
     const pi = armed();
-    assert.ok(!(await proposes(pi, [assistant(quoted)])), `${label}: a fenced declaration must not propose`);
+    assert.ok(await isExcluded(pi, quoted), `${label}: the fenced step is not proposed`);
   }
 
   // (b) A blank line INSIDE a list item does NOT end the item, so it does NOT
@@ -2328,7 +2319,7 @@ test("P10: a container-ending line that is ALSO a fresh opener OPENS that new fe
       `${label}: the terminating line opens a new fence that swallows the declaration`,
     );
     const pi = armed();
-    assert.ok(!(await proposes(pi, [assistant(quoteEnd)])), `${label}: no bridge may be proposed`);
+    assert.ok(await isExcluded(pi, quoteEnd), `${label}: the quoted step is not proposed`);
 
     // LIST-container termination has the SAME skipped-line defect: the line
     // that dedents out of the list item is also a fresh top-level opener.
@@ -2345,7 +2336,7 @@ test("P10: a container-ending line that is ALSO a fresh opener OPENS that new fe
       `${label}: a dedent out of a list item that is also an opener must open the new fence`,
     );
     const piList = armed();
-    assert.ok(!(await proposes(piList, [assistant(listEnd)])), `${label}: no bridge may be proposed`);
+    assert.ok(await isExcluded(piList, listEnd), `${label}: the list step is not proposed`);
   }
 
   // DISCRIMINATING COMPANION: a container-ending line that is NOT an opener
@@ -2475,7 +2466,7 @@ test("P12: a list MARKER's own width is part of the content column, so the item'
       `${label}: a genuinely-fenced declaration is still excluded`,
     );
     const pi = armed();
-    assert.ok(!(await proposes(pi, [assistant(control)])), `${label}: no bridge may be proposed for a fenced declaration`);
+    assert.ok(await isExcluded(pi, control), `${label}: the fenced step is not proposed`);
   }
   // ...and the same control nested on a list-marker line, for both delimiters.
   for (const [label, delim] of [
@@ -2752,7 +2743,7 @@ test("P16: a same-line container EXIT that does NOT declare stays excluded, and 
       `${label}: a bare re-opener on the exit line must swallow the declaration`,
     );
     const piReopen = armed();
-    assert.ok(!(await proposes(piReopen, [assistant(reopen)])), `${label}: no bridge may be proposed`);
+    assert.ok(await isExcluded(piReopen, reopen), `${label}: the fenced step is not proposed`);
   }
   // Prose beneath prose: a paragraph is NEVER ended by an unmarked line, so the
   // container-exit exception must not leak into the ordinary paragraph case.
@@ -2935,7 +2926,7 @@ test("CORR29/F6: a marker that cannot interrupt a paragraph opens NO phantom fen
       `${dl}: a non-interrupting ordered marker must not open a phantom fence`,
     );
     const pi = armed();
-    assert.ok(!(await proposes(pi, [assistant(text)])), `${dl}: no bridge may be proposed`);
+    assert.ok(await isExcluded(pi, text), `${dl}: the fenced step is not proposed`);
   }
   // DISCRIMINATING COMPANION: a marker that CAN interrupt (`1.`) opens a fresh
   // block, so a real top-level declaration following an exited fence stays live
@@ -3182,12 +3173,8 @@ function handshake(
   pi,
   { text = "request", source = "interactive", steering = false, ctx = { ...UI, isIdle: () => true } } = {},
 ) {
-  pi.emit(
-    "input",
-    { type: "input", text, source, streamingBehavior: steering ? "steer" : undefined },
-    ctx,
-  );
-  pi.emit("before_agent_start", { type: "before_agent_start", prompt: text }, ctx);
+  const [result] = pi.emit("input", { type: "input", text, source, streamingBehavior: steering ? "steer" : undefined }, ctx);
+  if (!steering) pi.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: text, images: result?.images }, ctx);
   pi.emit("message_start", { type: "message_start", message: { role: "user", content: text } }, ctx);
 }
 
@@ -3698,7 +3685,7 @@ test("a provider WAIT has no adapter on the Pi bus and never silences the notice
 
 test("new input, session change, and shutdown cancel a pending WAIT check", async () => {
   for (const supersede of [
-    ["input", (pi) => pi.emit("input", { source: "interactive" }, IDLE_UI)],
+    ["delivered input", (pi) => handshake(pi, { ctx: IDLE_UI })],
     ["session_start", (pi) => pi.emit("session_start", {})],
     ["session_tree", (pi) => pi.emit("session_tree", {})],
   ]) {
@@ -3774,14 +3761,14 @@ test("CONTINUE payloads containing waiting terminology remain SYNTACTICALLY vali
   }
 });
 
-test("DONE, BLOCKED, and FAILED notify without continuing", async () => {
+test("DONE and supported BLOCKED declarations return control without continuing", async () => {
   // A STRUCTURED external BLOCKED is a supported nonhuman dependency: it
   // notifies and never continues. (The legacy unstructured repository-write
   // BLOCKED now receives decision repair instead - see the repair suite below,
   // where it is an intentional behavior change.)
   const externalBlocked =
     "I cannot reach the migration host.\n\nSTATUS:BLOCKED external owner=ci-runner migration host unreachable";
-  for (const text of [DONE, externalBlocked, FAILED]) {
+  for (const text of [DONE, externalBlocked, "STATUS:BLOCKED exhausted both authorized routes were rejected; objective undelivered"]) {
     const pi = armed();
     const capture = captureStdout();
     try {
@@ -3797,143 +3784,57 @@ test("DONE, BLOCKED, and FAILED notify without continuing", async () => {
   }
 });
 
-test("marker near-misses still stop, but name the formatting cause", async () => {
-  // The reported defect: a status one space off column zero, or one whose
-  // payload wraps to the next line, parses to `null` exactly like a message
-  // that declares nothing. The parser result MUST stay null (no continuation),
-  // while the notice names the formatting problem.
-  const fixtures = [
-    ["leading space only", "Work remains.\n\n STATUS:CONTINUE do X"],
-    ["wrapped payload", "Work remains.\n\nSTATUS:CONTINUE do X\n and also Y"],
-    [
-      "the exact reported fixture",
-      "Next: the list-path defect, then LanceDB over the flat account.\n\n" +
-        " STATUS:CONTINUE fix the FileManager child-URI authority-dropping defect " +
-        "(filemanager.py list_files/list_children), then validate\n LanceDB " +
-        "create/append/reopen/query on the flat account.",
-    ],
-  ];
-  for (const [label, text] of fixtures) {
-    // Parser level: the message still declares nothing.
-    assert.equal(mod.readDeclaredMarker(assistant(text)), null, `parse: ${label}`);
-    // Pipeline level: no continuation, and a placement-specific notice.
-    const pi = armed();
-    const capture = captureStdout();
-    try {
-      assert.equal(await proposes(pi, [assistant(text)]), undefined, `propose: ${label}`);
-      assert.deepEqual(capture.chunks, [OSC_INVALID_PLACEMENT], `notice: ${label}`);
-    } finally {
-      capture.restore();
-    }
-  }
-
-  // The canonical form of the SAME declaration still continues.
-  assert.deepEqual(mod.readDeclaredMarker(assistant("Work remains.\n\nSTATUS:CONTINUE do X")), {
-    status: "continue",
-    payload: "do X",
-  });
-});
-
-test("no marker keeps the generic notice - the hint never fabricates a cause", async () => {
-  const pi = armed();
-  const capture = captureStdout();
+test("an explicit question cannot bypass the contact gate by ending with DONE", async () => {
+  const text = "USER_QUESTION: Should I run the required checks?\n\nSTATUS:DONE";
+  const h = idleContinueHarness();
   try {
-    assert.equal(await proposes(pi, [assistant("I did some work, but did not say what is next.")]), undefined);
-    assert.deepEqual(capture.chunks, [OSC_NOTIFY]);
-  } finally {
-    capture.restore();
-  }
+    const result = await proposes(h.pi, [assistant(text)]);
+    assert.equal(result?.entries.at(-1).customType, mod.REPAIR_CUSTOM_TYPE);
+    h.settle(text);
+    assert.match(h.pi.userMessages[0]?.text, /Do not ask or wait for the user/);
+    assert.deepEqual(h.notices(), []);
+    const example = "```text\nUSER_QUESTION: quoted example?\n```\n\nSTATUS:DONE";
+    assert.equal(await proposes(h.pi, [assistant(example)]), undefined, "reporting the example is not contact");
+  } finally { h.restore(); }
 });
 
-test("a column-zero marker whose payload wrapped reports the EMPTY-payload cause, not placement", async () => {
-  // The reported defect: the marker IS at column zero, but its payload sits on
-  // the next physical line, so the line parses to an empty payload. Telling the
-  // reader to "use a final column-zero STATUS line" is false - the line is
-  // already there - and sends them to fix formatting that was correct. The stop
-  // itself is unchanged: a wrapped marker still declares nothing.
-  for (const [label, text] of [
-    ["WAIT payload wrapped", "Work remains.\n\nSTATUS:WAIT\nsubagent a1b2c3d4 complete"],
-    ["CONTINUE payload wrapped", "Work remains.\n\nSTATUS:CONTINUE\ndo the thing"],
-    ["BLOCKED payload wrapped", "Work remains.\n\nSTATUS:BLOCKED\nowner=ci waiting"],
+test("marker near-misses resume quietly; their diagnostics remain accurate when continuation is disabled", async () => {
+  for (const [label, text, fallback] of [
+    ["no marker", "I did some work, but did not say what is next.", OSC_NOTIFY],
+    ["leading space", "Work remains.\n\n STATUS:CONTINUE do X", OSC_INVALID_PLACEMENT],
+    ["trailing line", "Work remains.\n\nSTATUS:CONTINUE do X\n and also Y", OSC_INVALID_PLACEMENT],
+    ["reported fixture", "Next: the list-path defect, then LanceDB over the flat account.\n\n" +
+      " STATUS:CONTINUE fix the FileManager child-URI authority-dropping defect " +
+      "(filemanager.py list_files/list_children), then validate\n LanceDB create/append/reopen/query on the flat account.", OSC_INVALID_PLACEMENT],
+    ["wrapped WAIT", "Work remains.\n\nSTATUS:WAIT\nsubagent a1b2c3d4 complete", OSC_EMPTY_PAYLOAD],
+    ["wrapped CONTINUE", "Work remains.\n\nSTATUS:CONTINUE\ndo the thing", OSC_EMPTY_PAYLOAD],
+    ["wrapped BLOCKED", "Work remains.\n\nSTATUS:BLOCKED\nowner=ci waiting", OSC_EMPTY_PAYLOAD],
+    // DONE takes no payload: the fallback must not suggest adding one.
+    ["DONE followed by prose", "Done.\n\nSTATUS:DONE\ntrailing prose", OSC_INVALID_PLACEMENT],
   ]) {
-    assert.equal(mod.readDeclaredMarker(assistant(text)), null, `parse: ${label}`);
-    const pi = armed();
     const capture = captureStdout();
     try {
-      assert.equal(await proposes(pi, [assistant(text)]), undefined, `propose: ${label}`);
-      assert.deepEqual(capture.chunks, [OSC_EMPTY_PAYLOAD], `notice: ${label}`);
-    } finally {
-      capture.restore();
-    }
-  }
-
-  // A DONE whose payload wrapped is a payload-free status, so it must NOT be
-  // reported as a missing payload; it simply does not declare as DONE either.
-  assert.equal(
-    mod.readDeclaredMarker(assistant("Done.\n\nSTATUS:DONE\ntrailing prose")),
-    null,
-  );
-});
-
-test("a payload-free status that does not declare never gets the payload-placement hint", async () => {
-  // C41-1. `STATUS:DONE` FORBIDS a payload, so `STATUS:DONE` followed by a
-  // wrapped `trailing prose` line is a genuinely ineligible/ignored marker - not
-  // a missing payload. The old `markerProblemFor` returned `empty-payload` for
-  // ANY column-zero candidate with an empty payload, so the emitted notice told
-  // the reader to add a payload to DONE, which is invalid advice.
-  const text = "Done.\n\nSTATUS:DONE\ntrailing prose";
-
-  // Parser is unchanged: the message declares nothing.
-  assert.equal(mod.readDeclaredMarker(assistant(text)), null, "parse: declares nothing");
-
-  // The notice is the real observable. It must NOT carry payload-placement
-  // advice; the line is simply ineligible as a marker.
-  const pi = armed();
-  const capture = captureStdout();
-  try {
-    assert.equal(await proposes(pi, [assistant(text)]), undefined, "propose: no continuation");
-    assert.deepEqual(capture.chunks, [OSC_INVALID_PLACEMENT], "notice: placement cause, not payload");
-    assert.equal(
-      capture.chunks.some((chunk) => chunk.includes("put the payload on the SAME line")),
-      false,
-      "payload-placement advice must not appear",
-    );
-  } finally {
-    capture.restore();
-  }
-});
-
-test("a payload-bearing status with a wrapped payload keeps the same-line hint", async () => {
-  // Complementary case: CONTINUE/WAIT DO require a payload, so a column-zero
-  // line whose payload wrapped onto the next line is a genuine empty-payload
-  // problem and MUST still receive the same-line hint.
-  for (const [label, text] of [
-    ["CONTINUE payload wrapped", "Work remains.\n\nSTATUS:CONTINUE\ndo the thing"],
-    ["WAIT payload wrapped", "Work remains.\n\nSTATUS:WAIT\nsubagent a1b2c3d4 complete"],
-  ]) {
-    assert.equal(mod.readDeclaredMarker(assistant(text)), null, `parse: ${label}`);
-    const pi = armed();
-    const capture = captureStdout();
-    try {
-      assert.equal(await proposes(pi, [assistant(text)]), undefined, `propose: ${label}`);
-      assert.deepEqual(capture.chunks, [OSC_EMPTY_PAYLOAD], `notice: ${label}`);
+      assert.equal(mod.readDeclaredMarker(assistant(text)), null, label);
+      assert.ok(isGenericRecovery(await proposes(armed(), [assistant(text)])), label);
+      assert.deepEqual(capture.chunks, [], `${label}: recovery needs no attention`);
+      assert.equal(await proposes(armedWithBudget(0), [assistant(text)]), undefined, label);
+      assert.deepEqual(capture.chunks, [fallback], `${label}: operator disabled continuation`);
     } finally {
       capture.restore();
     }
   }
 });
 
-test("quoted, fenced and list examples never propose a continuation", async () => {
-  // Widening acceptance to these was considered and rejected: each would grant
-  // an unwarranted continuation. They must not continue.
+test("quoted, fenced and list examples neither stop the objective nor supply the next step", async () => {
   for (const [label, text] of [
-    ["a fenced example", "Here is the protocol:\n\n```\nSTATUS:CONTINUE x\n```"],
-    ["a quoted example", 'The agent said "STATUS:CONTINUE x" in its reply.'],
-    ["a list item", "Example:\n\n  STATUS:CONTINUE x"],
-    ["prose beneath prose", "Next steps:\nSTATUS:CONTINUE x"],
+    ["a fenced example", "Here is the protocol:\n\n```\nSTATUS:DONE\n```"],
+    ["a terminal-looking final line inside an open fence", "```text\n\nSTATUS:DONE"],
+    ["an example quoted as a block", "> STATUS:BLOCKED external owner=example example-step-only"],
+    ["a quoted example", 'The agent said "STATUS:BLOCKED external owner=example test" in its reply.'],
+    ["a list item", "Example:\n\n  STATUS:CONTINUE example-step-only"],
+    ["prose beneath prose", "Next steps:\nSTATUS:CONTINUE example-step-only"],
   ]) {
-    const pi = armed();
-    assert.equal(await proposes(pi, [assistant(text)]), undefined, label);
+    assert.ok(await isExcluded(armed(), text), label);
   }
 });
 
@@ -3944,22 +3845,16 @@ test("the canonical acceptance boundary is unchanged", () => {
     mod.readDeclaredMarker(assistant("Done.\n\nSTATUS:CONTINUE x"))?.status,
     "continue",
   );
-  // NOT null: the line parses but is ineligible, so it resolves to `unknown`
-  // with a problem. Safety is identical - `unknown` never continues.
+  // The line parses but is ineligible: it cannot supply an instruction.
   const inline = mod.readDeclaredMarker(assistant("Done.\nSTATUS:CONTINUE x"));
   assert.equal(inline?.status, "unknown");
   assert.equal(inline?.problem, "ineligible-line");
 });
 
-test("a malformed marker notifies once across boundary and settlement", async () => {
-  // The BOUNDARY is the first notifying entry point of a real turn, so this
-  // exercises the full audio dedupe chain: boundary -> settlement -> UI prompt
-  // -> new epoch. The malformed marker is used because it genuinely NOTIFIES at
-  // the boundary, unlike an accepted CONTINUE (which is deliberately silent and
-  // is covered separately). Every step asserts BOTH channels so a regression
-  // that re-sounds the settle or the prompt cannot pass on the banner alone.
+test("with continuation disabled, a formatting notice is deduplicated across the boundary, settlement and UI", async () => {
   const text = "Work remains.\n\n STATUS:CONTINUE do X";
-  const { pi, out, restore } = registerViaDefault(undefined, { ZELLIJ_PANE_ID: "" });
+  const pi = armedWithBudget(0);
+  const out = captureStdout();
   try {
     await withPlatformAsync("darwin", async () => {
       const view = sessionView([assistant(text)]);
@@ -3995,11 +3890,11 @@ test("a malformed marker notifies once across boundary and settlement", async ()
       );
     });
   } finally {
-    restore();
+    out.restore();
   }
 });
 
-test("the settlement-only path also names a malformed marker", async () => {
+test("the settlement-only path without an idle predicate retains formatting diagnostics", async () => {
   // The boundary call and the settlement call are INDEPENDENT paths. This
   // exercises settlement alone, so a regression that drops the hint from the
   // settlement branch cannot hide behind the boundary assertion above.
@@ -4021,38 +3916,97 @@ test("the settlement-only path also names a malformed marker", async () => {
   }
 });
 
-test("an unknown status notifies: 'notify when not sure'", async () => {
-  const cases = [
-    ["no marker at all", assistant("I did some work, but did not say what is next.")],
+test("settling on a terminal tool result does not restart the model", async () => {
+  const h = fakeClockHarness({ canSend: true });
+  const call = { ...assistantWithParts([{ type: "toolCall", id: "out", name: "structured_output", arguments: {} }]), stopReason: "toolUse" };
+  // Pi's tool loop consumes `terminate: true`; the projected result doesn't carry that flag.
+  const result = { role: "toolResult", toolCallId: "out", toolName: "structured_output", content: [], isError: false };
+  const messages = [user("Return structured output"), call, result];
+  const ctx = { ...h.ctx, sessionManager: sessionView(messages) };
+  const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+  assert.equal(await before(), undefined);
+  h.pi.emit("agent_settled", settleEvent(), ctx);
+  assert.deepEqual(h.pi.userMessages, []);
+  messages.push(assistant("There is more to check."));
+  assert.equal((await before())?.continue, true, "a later completed model response is assessed normally");
+});
+
+test("excluded shell history leaves the last response in control at settle and reload", async () => {
+  const shell = { role: "bashExecution", command: "true", output: "", exitCode: 0, cancelled: false, excludeFromContext: true };
+  const first = fakeClockHarness({ canSend: true });
+  const messages = [assistant(DONE), shell];
+  const ctx = { ...first.ctx, sessionManager: sessionView(messages) };
+  assert.equal(await handlerFor(first.pi, "agent_before_settle")(boundaryEvent(messages), ctx), undefined);
+  first.pi.emit("agent_settled", settleEvent(), ctx);
+  assert.deepEqual(first.pi.userMessages, []);
+  handshake(first.pi, { ctx, text: "Start the next job" }); // The previous request actually closed.
+  first.observeStart("oracle-1");
+  messages.unshift(user("Start the next job"));
+  messages[1] = WAIT_ON("oracle-1");
+  const h = fakeClockHarness({ entries: first.persisted, canSend: true });
+  const reload = { ...h.ctx, sessionManager: { ...sessionView(messages), getBranch: h.branch } };
+  h.pi.emit("session_start", { reason: "reload" }, reload);
+  assert.equal(h.bus.rpcRequests.length, 1, "the excluded shell history does not hide the child's watchdog");
+  assert.equal(h.pendingTimers(), 1);
+  h.pi.emit("session_shutdown", {}, reload);
+});
+
+test("reload cannot restart a failed parent turn to answer a child", () => {
+  const first = fakeClockHarness();
+  first.observeStart("oracle-1");
+  const ask = blockingAsk("need-reply");
+  first.persisted.push({ type: "custom_message", customType: ask.customType, details: ask.details });
+  for (const stopReason of ["error", "aborted"]) {
+    const h = fakeClockHarness({ entries: first.persisted, canSend: true });
+    const messages = [ask, { ...assistant(""), stopReason }];
+    const ctx = { ...h.ctx, sessionManager: { ...sessionView(messages), getBranch: h.branch } };
+    h.pi.emit("session_start", { reason: "reload" }, ctx);
+    assert.deepEqual(h.pi.userMessages, [], stopReason);
+    assert.equal(h.pendingTimers(), 0);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("a completed assistant turn with no valid stop always gets the same generic bridge", async () => {
+  for (const [label, message] of [
+    ["plain prose", assistant("I did some work, but did not say what is next.")],
     ["a table", assistant("| a | b |\n|---|---|\n| 1 | 2 |")],
     ["empty text", assistant("")],
     ["thinking only", thinking("STATUS:DONE")],
-    ["a tool result as the final message", { role: "toolResult", content: [{ type: "text", text: DONE }] }],
-    ["a user message as the final message", user("what now?")],
-    ["an ambiguous pair", assistant("STATUS:DONE\nSTATUS:CONTINUE x"), OSC_INVALID_PLACEMENT],
-    ["a malformed status", assistant("hn\nSTATUS:CONTINUE"), OSC_INVALID_PLACEMENT],
-    // Near-misses are still REFUSED; their notice now names the formatting
-    // cause instead of the generic "needs attention". Acceptance is unchanged:
-    // every case here still proposes no continuation. The two fixtures above
-    // changed notice text only - both are `ineligible-line` (a status with no
-    // blank line above it), which the placement hint describes more precisely
-    // than the generic notice did. A TRUE `ambiguous` (blank line between two
-    // conflicting statuses) is asserted separately below.
-    ["a truly ambiguous pair", assistant("STATUS:DONE x\n\nSTATUS:CONTINUE x"), OSC_AMBIGUOUS],
-  ];
-  for (const [label, message, notice = OSC_NOTIFY] of cases) {
-    const pi = armed();
+    ["missing blank line", assistant("STATUS:DONE\nSTATUS:CONTINUE example-step-only")],
+    ["malformed", assistant("hn\nSTATUS:CONTINUE")],
+    ["ambiguous", assistant("STATUS:DONE\n\nSTATUS:BLOCKED external owner=ci example-step-only")],
+    ["unrecognized", assistant("STATUS:UNSURE example-step-only")],
+  ]) {
     const capture = captureStdout();
     try {
-      assert.equal(await proposes(pi, [message]), undefined, label);
-      assert.deepEqual(capture.chunks, [notice], label);
+      assert.ok(isGenericRecovery(await proposes(armed(), [message])), label);
+      assert.deepEqual(capture.chunks, [], label);
     } finally {
       capture.restore();
     }
   }
 });
 
-test("a missing marker notifies at actual settlement", async () => {
+test("without an assistant response in this request, an unknown boundary cannot infer an objective", async () => {
+  for (const tail of [
+    [],
+    [{ role: "toolResult", content: [{ type: "text", text: DONE }] }],
+    [user("STATUS:DONE")],
+    [{ role: "custom", content: "STATUS:DONE" }],
+    [assistant(CONTINUE), user("new request"), { role: "custom", content: DONE }],
+  ]) {
+    const capture = captureStdout();
+    try {
+      assert.equal(await proposes(armed(), tail), undefined);
+      assert.deepEqual(capture.chunks, [OSC_NOTIFY]);
+    } finally {
+      capture.restore();
+    }
+  }
+});
+
+test("without a live idle predicate, a markerless settlement falls back to notification", async () => {
   const { pi, out, restore } = registerViaDefault(undefined, { ZELLIJ_PANE_ID: "" });
   try {
     pi.emit("agent_settled", settleEvent(), { ...UI, sessionManager: sessionView([assistant("nothing declared")]) });
@@ -4823,23 +4777,20 @@ test("a trailing draft with no text never resurrects an older declaration", asyn
   }
 });
 
-test("the fallback never overrides a final message that has text and no marker", async () => {
-  // Each case gets a FRESH registered instance: `notify` is deduped per session,
-  // so reusing one instance would swallow the second notification.
-  const cases = [
+test("a trailing entry never resurrects an older WAIT, CONTINUE or DONE", async () => {
+  for (const [label, tail, completedResponse = true] of [
     ["prose with no marker", [assistant(WAIT), assistant("Still thinking about it.")]],
     ["a text-free assistant tail", [assistant(CONTINUE), assistantWithParts([])]],
-    ["a text-free tool tail", [assistant(WAIT), { role: "toolResult", content: [] }]],
-  ];
-  for (const [label, tail] of cases) {
-    const pi = armed();
+    ["an earlier phase's DONE", [assistant(DONE), assistant("There is more to do.")]],
+    ["a final tool result", [assistant(WAIT), { role: "toolResult", content: [] }], false],
+    ["a new assistant after a custom note", [assistant(CONTINUE), { role: "custom", content: DONE }, assistant("Still working.")]],
+  ]) {
     const capture = captureStdout();
     try {
-      // An absent FINAL declaration means "unknown", never "fall back to an
-      // older declaration": a stale WAIT would wrongly stay silent and a stale
-      // CONTINUE would restart work the model did not ask for.
-      assert.equal(await proposes(pi, tail), undefined, label);
-      assert.deepEqual(capture.chunks, [OSC_NOTIFY], `${label} notifies`);
+      const result = await proposes(armed(), tail);
+      if (completedResponse) assert.ok(isGenericRecovery(result), label);
+      else assert.equal(result, undefined, label); // a tool result is not a completed model response
+      assert.deepEqual(capture.chunks, completedResponse ? [] : [OSC_NOTIFY], label);
     } finally {
       capture.restore();
     }
@@ -6116,9 +6067,11 @@ test("a subagent:child-status terminal transition retires an observed run for WA
  * in order. A 72-hour scenario therefore executes in microseconds and never
  * touches a real timer. Provenance persistence is modelled with an entry array
  * that `appendEntry` appends to and a `getBranch()` reader returns from, exactly
- * as Pi's session store behaves.
+ * as Pi's session store behaves. By default there is no send surface so legacy
+ * negative-proof tests can assert the fallback notice. Recovery tests enable
+ * canSend and assert both parent delivery and silence.
  */
-function fakeClockHarness({ runId = "oracle-1", states = () => "running", entries = [], deferReplies = false, files = new Map(), envelope = undefined } = {}) {
+function fakeClockHarness({ runId = "oracle-1", states = () => "running", entries = [], deferReplies = false, files = new Map(), envelope = undefined, canSend = false, env = {} } = {}) {
   const persisted = [...entries];
   const timers = [];
   let now = 0;
@@ -6197,6 +6150,7 @@ function fakeClockHarness({ runId = "oracle-1", states = () => "running", entrie
     : withEnvelope;
   const branch = () => persisted;
   const pi = makePi();
+  if (!canSend) { delete pi.sendUserMessage; delete pi.sendMessage; } // Exercise the alert-only fallback.
   pi.events = bus;
   pi.appendEntry = (customType, data) => {
     const entry = { type: "custom", customType, data };
@@ -6205,6 +6159,7 @@ function fakeClockHarness({ runId = "oracle-1", states = () => "running", entrie
   };
   const filesystem = new Map(files);
   mod.registerSessionSupervisor(pi, {
+    ...env,
     readFile: (path) => (filesystem.has(path) ? filesystem.get(path) : null),
     schedule: (run, ms) => {
       const handle = { run, due: now + ms, id: ++seq };
@@ -6293,6 +6248,649 @@ function fakeClockHarness({ runId = "oracle-1", states = () => "running", entrie
 }
 
 const WAIT_ON = (runId) => assistant(`Waiting on the child.\n\nSTATUS:WAIT subagent ${runId} complete`);
+
+function assertChildReconciliation(pi) {
+  assert.equal(pi.userMessages.length, 1, "exactly one parent turn, never a child relaunch");
+  assert.equal(pi.userMessages[0].options.deliverAs, "followUp");
+  assert.match(pi.userMessages[0].text, /^\[session-supervisor:child-wake\]/);
+  assert.match(pi.userMessages[0].text, /not resubmit or start a competing writer/i);
+}
+
+const childTurn = (h) => ({ ...h.ctx, sessionManager: { ...h.ctx.sessionManager,
+  buildSessionProjection: () => ({ messages: [assistant("Workers are doing the assigned checks.")] }),
+} });
+const stopChild = (h, id) => h.bus.emit(mod.OBSERVED_RUN_TERMINAL_TOPIC, {
+  runId: id, childId: id, status: "stopped",
+});
+
+test("child wake: an unmarked turn waits without a competing turn; loss after repeated checks reconciles once", async () => {
+  let live = true;
+  const h = fakeClockHarness({ canSend: true, states: () => live ? "running" : null });
+  const ctx = childTurn(h), boundary = boundaryEvent(ctx.sessionManager.buildSessionProjection().messages);
+  const capture = captureStdout();
+  try {
+    h.observeStart("oracle-1");
+    assert.equal(await handlerFor(h.pi, "agent_before_settle")(boundary, ctx), undefined);
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.advance(3 * WAIT_RECHECK_MS);
+    assert.equal(h.bus.rpcRequests.length, 4, "each check targets the same run");
+    assert.ok(h.bus.rpcRequests.every(r => r.method === "status" && r.params.runId === "oracle-1"));
+    assert.deepEqual(h.pi.userMessages, []);
+    live = false;
+    h.advance(WAIT_RECHECK_MS + WAIT_VERIFICATION_MS);
+    assertChildReconciliation(h.pi);
+    h.pi.emit("agent_settled", settleEvent(), ctx); // host has not started the accepted send yet
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.advance(WAIT_RECHECK_MS * 2);
+    assertChildReconciliation(h.pi);
+    assert.equal(h.pendingTimers(), 0);
+    assert.deepEqual(capture.chunks, [OSC_UNVERIFIED_WAIT], "a lost recovery receives one bounded alert, never an automatic replay");
+    assert.equal((await handlerFor(h.pi, "agent_before_settle")(boundary, ctx))?.continue, true,
+      "expiry releases the send guard even without a new turn");
+  } finally { capture.restore(); }
+});
+
+test("idle fallback: a dropped follow-up alerts once without replay; an actual delivery clears the watch", () => {
+  for (const delivered of [false, true]) {
+    const h = fakeClockHarness({ canSend: true });
+    const ctx = childTurn(h), out = captureStdout();
+    try {
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.equal(h.pi.userMessages.length, 1);
+      const message = { role: "custom", ...h.pi.userMessages[0].message };
+      if (delivered) h.pi.emit("message_start", { message }, ctx);
+      h.advance(4 * WAIT_RECHECK_MS);
+      assert.deepEqual(out.chunks, delivered ? [] : [OSC_NOTIFY]);
+      assert.equal(h.pi.userMessages.length, 1);
+      assert.equal(h.pendingTimers(), 0);
+    } finally { out.restore(); h.pi.emit("session_shutdown", {}, ctx); }
+  }
+});
+
+const reviewRun = "9a38c0a9-5a45-464c-a489-000000000009";
+const reviewMarker = owner => assistant(`Delivery review pending.\n\nSTATUS:BLOCKED external owner=${owner} R-DELIVERY-9 in flight; resume on receipt.`);
+const reviewTurn = (h, last) => ({ ...h.ctx, sessionManager: { ...h.ctx.sessionManager, ...sessionView([last]) } });
+
+test("child external label: the reported review keeps its exact native watchdog and lost-delivery recovery", async () => {
+  for (const [runId, agent, owner] of [[reviewRun, "oracle", "oracle-9a38c0a9"], [reviewRun, "worker", "9a38c0a9"],
+    ["worker-2468", "worker", "worker-2468"]]) {
+    const h = fakeClockHarness({ canSend: true, runId }), last = reviewMarker(owner), ctx = reviewTurn(h, last);
+    const out = captureStdout();
+    try {
+      h.observeStart("other", "worker"); // Not the owner named in the declaration.
+      h.observeStart(runId, agent);
+      assert.equal(await handlerFor(h.pi, "agent_before_settle")(boundaryEvent([last]), ctx), undefined);
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      h.advance(WAIT_RECHECK_MS);
+      assert.deepEqual(h.bus.rpcRequests.map(r => r.params.runId), [runId, runId], owner);
+      assert.equal(h.pendingTimers(), 1, "one native watchdog; no separate check task");
+      assert.deepEqual(h.pi.userMessages, []);
+      assert.deepEqual(out.chunks, [], "an internal review is not a user stop");
+      h.pi.emit("message_start", { message: { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "other" }] } } }, ctx);
+      stopChild(h, runId);
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      h.advance(WAIT_RECHECK_MS);
+      assertChildReconciliation(h.pi);
+    } finally { out.restore(); h.pi.emit("session_shutdown", {}, ctx); }
+  }
+});
+
+test("child external label: an unknown, superseded or non-delivering child cannot stop or claim a wake", async () => {
+  for (const scenario of ["unknown", "replacement", "foreign", "workflow", "RPC timeout"]) {
+    const h = fakeClockHarness({ canSend: true, runId: reviewRun, states: () => null });
+    const last = reviewMarker("oracle-9a38c0a9"), ctx = reviewTurn(h, last);
+    if (scenario !== "unknown") h.observeStart(reviewRun, "oracle", undefined,
+      scenario === "workflow" ? { parentWorkflowRunId: "flow" } : scenario === "foreign" ? { sessionFile: "elsewhere" } : {});
+    if (scenario === "replacement") handshake(h.pi, { ctx, text: "replacement request" });
+    const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent([last]), ctx);
+    if (scenario === "RPC timeout") {
+      assert.equal(await before(), undefined, "allow bounded verification of the observed launch");
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      h.advance(WAIT_VERIFICATION_MS);
+      assertChildReconciliation(h.pi);
+      h.pi.emit("message_start", { message: { role: "custom", ...h.pi.userMessages[0].message } }, ctx);
+    }
+    assert.equal((await before())?.continue, true, scenario);
+    assert.equal(h.bus.rpcRequests.length, scenario === "RPC timeout" ? 1 : 0, scenario);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child external label: a blocking ask is ready work; a genuine external outage is still a stop", async () => {
+  const h = fakeClockHarness({ canSend: true, runId: reviewRun });
+  h.observeStart(reviewRun, "oracle");
+  const last = reviewMarker("oracle-9a38c0a9"), ctx = reviewTurn(h, last);
+  const question = assistant("USER_QUESTION: May I publish?\n\nSTATUS:BLOCKED external owner=oracle-9a38c0a9 R-DELIVERY-9 in flight.");
+  const repair = await handlerFor(h.pi, "agent_before_settle")(boundaryEvent([question]), ctx);
+  assert.equal(repair?.entries?.at(-1).customType, mod.REPAIR_CUSTOM_TYPE, "a child is not authority for user contact");
+  const ask = blockingAsk("scope", { runId: reviewRun });
+  const draft = await handlerFor(h.pi, "agent_before_settle")(boundaryEvent([ask, last]), ctx);
+  assert.equal(draft?.continue, true);
+  assert.match(draftText(h, draft), /subagent_supervisor.*"scope"/s);
+  assert.deepEqual(h.bus.rpcRequests, []);
+  h.pi.emit("message_start", { message: supervisorReply("scope", reviewRun) }, ctx);
+  const outage = assistant("STATUS:BLOCKED external owner=oracle-cloud Registry unavailable until the service is restored.");
+  const out = captureStdout();
+  try {
+    h.pi.emit("agent_settled", settleEvent(), reviewTurn(h, outage));
+    assert.equal(h.pendingTimers(), 0);
+    assert.deepEqual(h.bus.rpcRequests, []);
+    assert.deepEqual(h.pi.userMessages, []);
+    assert.deepEqual(out.chunks, [OSC_NOTIFY]);
+  } finally { out.restore(); h.pi.emit("session_shutdown", {}, ctx); }
+});
+
+test("child external label: reload verifies the original run, not the review label", () => {
+  const first = fakeClockHarness(), last = reviewMarker("oracle-9a38c0a9");
+  first.observeStart(reviewRun);
+  const h = fakeClockHarness({ entries: first.persisted, canSend: true, runId: reviewRun });
+  const ctx = reviewTurn(h, last);
+  h.pi.emit("session_start", { reason: "reload" }, ctx);
+  h.advance(WAIT_RECHECK_MS);
+  assert.deepEqual(h.bus.rpcRequests.map(r => r.params.runId), [reviewRun, reviewRun]);
+  assert.deepEqual(h.pi.userMessages, []);
+  h.pi.emit("session_shutdown", {}, ctx);
+});
+
+test("child wake: normal batched completion, queued parent work, busy parent, and interruption preempt recovery", () => {
+  for (const transition of ["notice", "queued", "busy", "replace", "tree", "shutdown", "abort"]) {
+    const h = fakeClockHarness({ canSend: true });
+    const ctx = childTurn(h);
+    h.pi.emit("session_start", { reason: "startup" }, ctx);
+    h.observeStart("oracle-1");
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    assert.equal(h.bus.rpcRequests.length, 1, transition);
+    stopChild(h, "oracle-1");
+    assert.deepEqual(h.pi.userMessages, [], "runner exit precedes the batched completion wake");
+    if (transition === "notice") h.pi.emit("message_start", { message: { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } } }, ctx);
+    if (transition === "queued") ctx.hasPendingMessages = () => true;
+    if (transition === "busy") ctx.isIdle = () => false;
+    if (transition === "replace") handshake(h.pi, { ctx, text: "new request" });
+    if (transition === "tree") h.pi.emit("session_tree", {}, ctx);
+    if (transition === "shutdown") h.pi.emit("session_shutdown", {}, ctx);
+    if (transition === "abort") h.pi.emit("agent_settled", { aborted: true }, ctx);
+    h.advance(3 * WAIT_RECHECK_MS);
+    assert.deepEqual(h.pi.userMessages, [], transition);
+    assert.equal(h.pendingTimers(), 0, transition);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child wake: a fast exit before either settle hook gives normal delivery first refusal", async () => {
+  for (const deliver of [true, false]) {
+    const h = fakeClockHarness({ canSend: true });
+    const ctx = childTurn(h);
+    const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(ctx.sessionManager.buildSessionProjection().messages), ctx);
+    h.observeStart("oracle-1");
+    stopChild(h, "oracle-1"); // the runner exited before the parent even finished its reply
+    assert.equal((await before())?.continue, undefined, "do not race the normal completion notice");
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.advance(WAIT_RECHECK_MS - 1);
+    assert.deepEqual(h.pi.userMessages, []);
+    if (deliver) h.pi.emit("message_start", { message: { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } } }, ctx);
+    h.advance(1);
+    if (deliver) {
+      assert.deepEqual(h.pi.userMessages, [], "the real completion is the only wake");
+      assert.equal((await before())?.continue, true, "a delivered child cannot hold a later unfinished reply");
+    } else {
+      assertChildReconciliation(h.pi);
+      assert.equal(h.pendingTimers(), 1, "accepted recovery is not yet a receipt");
+      h.pi.emit("message_start", { message: { ...h.pi.userMessages[0].message, role: "custom" } }, ctx);
+    }
+    assert.equal(h.pendingTimers(), 0);
+  }
+});
+
+test("child wake: a terminal child with no delivery wakes its parent once, not once per stopped event", () => {
+  const h = fakeClockHarness({ canSend: true });
+  h.observeStart("oracle-1");
+  h.pi.emit("agent_settled", settleEvent(), childTurn(h));
+  stopChild(h, "oracle-1");
+  h.advance(WAIT_RECHECK_MS - 1);
+  stopChild(h, "oracle-1");
+  assert.deepEqual(h.pi.userMessages, []);
+  h.advance(1);
+  assertChildReconciliation(h.pi);
+  h.advance(WAIT_RECHECK_MS * 3);
+  assertChildReconciliation(h.pi);
+});
+
+test("child wake: a live sibling owns the next turn when another child's wake disappears", () => {
+  const h = fakeClockHarness({ canSend: true, envelope: req => ({ version: 1, method: "status", requestId: req.requestId,
+    success: true, data: rpcTargetedReply(req.params.runId, req.params.runId === "stale" ? "failed" : "running"),
+  }) });
+  h.observeStart("stale");
+  h.observeStart("live");
+  h.pi.emit("agent_settled", settleEvent(), childTurn(h));
+  h.advance(3 * WAIT_RECHECK_MS);
+  assert.deepEqual(h.pi.userMessages, []);
+  assert.equal(h.pendingTimers(), 1);
+  stopChild(h, "live");
+  h.advance(WAIT_RECHECK_MS);
+  assertChildReconciliation(h.pi);
+});
+
+const blockingAsk = (requestId, extra = {}) => ({ role: "custom", customType: "subagent_supervisor_request",
+  details: { id: requestId, requestId, runId: "oracle-1", reason: "need_decision", expectsReply: true, ...extra },
+});
+const supervisorReply = (replyTo, runId = "oracle-1", isError = false) => ({ role: "toolResult",
+  toolName: "subagent_supervisor", isError, content: [], details: { replyTo, runId, agent: "oracle" },
+});
+
+test("child wake: a blocking ask owns parent work until its exact successful reply, not prose or another reply", async () => {
+  const h = fakeClockHarness({ canSend: true });
+  const messages = [blockingAsk("first"), blockingAsk("second"), assistant("I already answered the worker.")];
+  const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, buildSessionProjection: () => ({ messages }) } };
+  const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+  h.observeStart("oracle-1");
+  h.observeStart("sibling");
+  for (const message of messages) h.pi.emit("message_start", { message }, ctx);
+  const owed = async () => {
+    const draft = await before();
+    assert.equal(draft?.continue, true, "neither the blocked child nor a sibling may park the parent");
+    assert.match(draftText(h, draft), /subagent_supervisor.*replyTo/s);
+  };
+  await owed();
+  h.pi.emit("agent_settled", settleEvent(), ctx);
+  assert.match(h.pi.userMessages[0]?.text ?? "", /subagent_supervisor.*replyTo/s);
+  h.pi.emit("message_start", { message: { role: "custom", ...h.pi.userMessages[0].message } }, ctx);
+  assert.deepEqual(h.bus.rpcRequests, []);
+  messages.push(assistant(DONE)); // a declared finish does not answer a still-live request
+  await owed();
+  for (const message of [supervisorReply("first"), supervisorReply("second", "sibling"),
+    supervisorReply("second", "oracle-1", true), { ...supervisorReply("second"), toolName: "other_tool" },
+    { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "sibling" }] } }]) {
+    h.pi.emit("message_start", { message }, ctx);
+    messages.push(message, WAIT_ON("oracle-1"));
+    await owed();
+  }
+  const ok = supervisorReply("second");
+  h.pi.emit("message_start", { message: ok }, ctx);
+  messages.push(ok, assistant("Worker is continuing."));
+  assert.equal(await before(), undefined, "both exact replies restore ordinary child wait ownership");
+  h.pi.emit("agent_settled", settleEvent(), ctx);
+  assert.equal(h.bus.rpcRequests.at(-1)?.params.runId, "oracle-1");
+});
+
+test("child wake: progress, a quoted request and an old objective's ask cannot require a reply", async () => {
+  const h = fakeClockHarness({ canSend: true });
+  h.observeStart("old-run");
+  const old = blockingAsk("old", { runId: "old-run" });
+  h.pi.emit("message_start", { message: old }, h.ctx);
+  handshake(h.pi, { ctx: h.ctx, text: "replacement" });
+  h.observeStart("oracle-1");
+  const messages = [old, user("replacement"), blockingAsk("progress", { expectsReply: false, reason: "progress_update" }),
+    assistant(`Pasted: ${JSON.stringify(blockingAsk("fake"))}`)];
+  assert.equal(await handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), h.ctx), undefined);
+});
+
+test("child wake: a late first ask cannot cross a replacement; a detached foreground call must belong to the current request", async () => {
+  const h = fakeClockHarness({ canSend: true });
+  const ctx = h.ctx, messages = [];
+  const emit = m => { messages.push(m); h.pi.emit("message_start", { message: m }, ctx); };
+  const start = id => h.pi.emit("tool_execution_start", { toolName: "subagent", toolCallId: id, args: { agent: "worker", async: false } }, ctx);
+  const result = (call, runId) => ({ role: "toolResult", toolName: "subagent", toolCallId: call, isError: false,
+    content: [], details: { mode: "single", runId, results: [{ agent: "worker", detached: true, detachedReason: "intercom coordination" }] } });
+  const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent([...messages, assistant(DONE)]), ctx);
+  handshake(h.pi, { ctx, text: "A" });
+  h.observeStart("old");
+  start("old-call");
+  handshake(h.pi, { ctx, text: "B" });
+  emit(result("old-call", "old-foreground"));
+  const filter = list => handlerFor(h.pi, "context")({ messages: list }, ctx)?.messages ?? list;
+  for (const runId of ["old", "old-foreground", "never launched"]) {
+    const ask = blockingAsk(runId + "-ask", { runId });
+    emit(ask);
+    assert.deepEqual(filter([ask]), [], "no stale instruction is sent to B's model");
+  }
+  assert.equal(await before(), undefined, "none of the late asks overrides B's DONE");
+  handshake(h.pi, { ctx, text: "Start a new foreground Worker." });
+  start("current-call");
+  const current = blockingAsk("current", { runId: "current-foreground" });
+  emit(current); // native ask may arrive before the tool returns
+  assert.deepEqual(filter([current]), [], "unbound before the result");
+  emit(result("current-call", "current-foreground"));
+  assert.deepEqual(filter([current]), [current], "the bound foreground ask now reaches the model");
+  assert.match(draftText(h, await before()), /replyTo: "current"/);
+  h.pi.emit("session_shutdown", {}, ctx);
+});
+
+test("child wake: reload binds compacted foreground asks to their actual launch, not a status query", () => {
+  for (const query of [false, true]) {
+    const h = fakeClockHarness();
+    handshake(h.pi, { ctx: h.ctx, text: "Use a Worker." });
+    const args = query ? { action: "status", id: "old-run" } : { agent: "worker", task: "check", async: false };
+    const ask = blockingAsk("details", { runId: "detached-run" });
+    h.persisted.push({ type: "message", message: assistantWithParts([{ type: "toolCall", id: "call", name: "subagent", arguments: args }]) },
+      { type: "custom_message", customType: ask.customType, details: ask.details },
+      { type: "message", message: { role: "toolResult", toolName: "subagent", toolCallId: "call", isError: false, details: { mode: "single", runId: "detached-run", results: [{ detached: true }] } } });
+    const restored = fakeClockHarness({ entries: h.persisted, canSend: true });
+    const ctx = { ...restored.ctx, sessionManager: { ...sessionView([assistant("Checking.")]), getBranch: restored.branch } };
+    restored.pi.emit("session_start", { reason: "reload" }, ctx);
+    if (query) assert.deepEqual(restored.pi.userMessages, []);
+    else assert.match(restored.pi.userMessages[0]?.text ?? "", /replyTo: "details"/);
+    restored.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child wake: native pending evidence closes a withdrawn ask without hiding a newer one (including reload)", async () => {
+  const h = fakeClockHarness({ canSend: true });
+  h.observeStart("oracle-1");
+  const messages = [blockingAsk("expired"), blockingAsk("new")];
+  const ctx = { ...h.ctx, sessionManager: { ...sessionView(messages), getBranch: h.branch } };
+  const deliver = m => {
+    h.pi.emit("message_start", { message: m }, ctx);
+    h.persisted.push(m.role === "custom" ? { ...m, type: "custom_message" } : { type: "message", message: m });
+  };
+  for (const m of messages) deliver(m);
+  const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent([...messages, assistant(DONE)]), ctx);
+  const pending = ids => ({ role: "toolResult", toolName: "subagent_supervisor", isError: false, details: { pending: ids.map(id => ({ id, runId: "oracle-1", expectsReply: true })) } });
+  assert.match(draftText(h, await before()), /replyTo: "expired"/);
+  h.pi.emit("tool_execution_start", { toolName: "subagent_supervisor", toolCallId: "refusal", args: { action: "reply", replyTo: "expired" } }, ctx);
+  deliver({ role: "toolResult", toolName: "subagent_supervisor", toolCallId: "refusal", isError: true, content: [{ type: "text", text: "No pending supervisor request found." }] });
+  assert.match(draftText(h, await before()), /replyTo: "new"/, "an uncertain refusal does not starve the new ask");
+  deliver(supervisorReply("new"));
+  assert.match(draftText(h, await before()), /action: "pending"/, "failed reply does not mean the child was answered");
+  deliver(pending(["third"]));
+  assert.match(draftText(h, await before()), /replyTo: "third"/);
+  // An earlier list can remain in the projection. Re-scanning it must not undo current evidence.
+  messages.push(pending([]));
+  assert.match(draftText(h, await before()), /replyTo: "third"/);
+  const restored = fakeClockHarness({ entries: h.persisted, canSend: true });
+  restored.pi.emit("session_start", { reason: "reload" }, { ...restored.ctx, sessionManager: { ...sessionView([assistant("Still working.")]), getBranch: restored.branch } });
+  assert.match(restored.pi.userMessages[0]?.text ?? "", /replyTo: "third"/);
+  deliver(pending([]));
+  assert.equal(await before(), undefined, "empty native pending list closes the last ask");
+});
+
+test("child wake: a queued reply prompt does not disclose the old ask to the replacement objective", () => {
+  const h = fakeClockHarness({ canSend: true });
+  const ask = blockingAsk("old-facts");
+  const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, ...sessionView([ask, assistant("I will answer.")]) } };
+  handshake(h.pi, { ctx, text: "A" });
+  h.observeStart("oracle-1");
+  h.pi.emit("message_start", { message: ask }, ctx);
+  h.pi.emit("agent_settled", settleEvent(), ctx);
+  const wake = { ...h.pi.userMessages[0]?.message, role: "custom" };
+  assert.equal(wake.details.kind, "child");
+  assert.ok(!wake.content.includes("old-facts"), "queued content is opaque before filtering");
+  const filter = () => handlerFor(h.pi, "context")({ messages: [user("base"), wake] }, ctx).messages;
+  assert.match(filter()[1].content, /replyTo: "old-facts"/);
+  handshake(h.pi, { ctx, text: "B" });
+  h.pi.emit("message_start", { message: wake }, ctx);
+  assert.deepEqual(filter(), [user("base")], "even a late native custom message can't instruct B to reply to A's child");
+  for (const stale of [ask, wake]) {
+    const done = [user("B"), assistant(DONE), stale];
+    assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(done), ctx), undefined,
+      "a filtered message must not hide B's DONE at the boundary");
+  }
+  assert.equal(h.pendingTimers(), 0);
+});
+
+const childContext = (h, messages) => handlerFor(h.pi, "context")({ messages }, h.ctx)?.messages ?? messages;
+const draftMessage = draft => ({ ...draft.entries.at(-1), role: "custom" });
+const draftText = (h, draft) => childContext(h, [draftMessage(draft)])[0]?.content;
+
+for (const owned of [false, true]) test(`child projection: trailing ${owned ? "current" : "superseded"} progress does not reopen DONE`, () => {
+  const h = fakeClockHarness({ canSend: true });
+  handshake(h.pi, { ctx: h.ctx, text: "A" }); h.observeStart("run-a");
+  handshake(h.pi, { ctx: h.ctx, text: "B" });
+  if (owned) h.observeStart("run-b");
+  const note = { ...blockingAsk("update", { runId: owned ? "run-b" : "run-a", expectsReply: false, reason: "progress_update" }), content: "Progress only." };
+  const done = assistant(DONE), messages = [user("B"), done, note];
+  const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, ...sessionView(messages) } };
+  h.pi.emit("message_start", { message: note }, ctx);
+  assert.deepEqual(childContext(h, messages), owned ? messages : [messages[0], done]);
+  assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx), undefined);
+  h.pi.emit("agent_settled", settleEvent(), ctx);
+  h.advance(2 * WAIT_RECHECK_MS);
+  assert.deepEqual(h.pi.userMessages, []);
+  assert.deepEqual(h.bus.rpcRequests, [], "passive progress does not park a finished request on a child");
+  assert.equal(h.pendingTimers(), 0);
+  h.pi.emit("session_shutdown", {}, ctx);
+});
+
+test("child projection: producer reminders never replace the underlying current ask or result", () => {
+  const h = fakeClockHarness();
+  handshake(h.pi, { ctx: h.ctx }); h.observeStart("oracle-1");
+  const fallbacks = ["subagent-supervisor-unanswered", "subagent-supervisor-blocked", "subagent-completion-unanswered", "subagent-completion-unhandled"].map(customType =>
+    ({ role: "custom", customType, content: "Act on an obsolete request.", details: { requestIds: ["obsolete", "owed"] } }));
+  const ask = blockingAsk("owed"), messages = [assistant(DONE), ask, ...fallbacks];
+  assert.deepEqual(childContext(h, messages), messages.slice(0, 2));
+  assert.match(draftText(h, handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), h.ctx)), /replyTo: "owed"/);
+  h.pi.emit("message_start", { message: supervisorReply("owed") }, h.ctx);
+  assert.deepEqual(childContext(h, messages), [messages[0]]);
+  assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), h.ctx), undefined);
+  h.pi.emit("session_shutdown", {}, h.ctx);
+});
+
+test("child projection: a committed reply draft follows the exact ask, not the next request", () => {
+  const h = fakeClockHarness({ canSend: true });
+  handshake(h.pi, { ctx: h.ctx, text: "A" });
+  h.observeStart("oracle-1");
+  const ask = { ...blockingAsk("a-17"), content: 'Reply to "a-17".' };
+  const draft = handlerFor(h.pi, "agent_before_settle")(boundaryEvent([ask, assistant("Answering.")]), h.ctx);
+  const bridge = draftMessage(draft);
+  assert.match(draftText(h, draft), /replyTo: "a-17"/);
+  assert.doesNotMatch(bridge.content, /a-17/, "Pi journals a ticket, not an unbound instruction");
+  handshake(h.pi, { ctx: h.ctx, text: "B" });
+  for (const reg of [h, fakeClockHarness({ entries: h.persisted })]) {
+    if (reg !== h) reg.pi.emit("session_start", { reason: "reload" }, reg.ctx);
+    const done = assistant(DONE), messages = [done, ask, bridge];
+    assert.deepEqual(childContext(reg, messages), [done]);
+    assert.equal(handlerFor(reg.pi, "agent_before_settle")(boundaryEvent(messages), reg.ctx), undefined);
+    reg.pi.emit("session_shutdown", {}, reg.ctx);
+  }
+});
+
+test("a saved ordinary or repair draft cannot instruct a replacement or displace its DONE", () => {
+  for (const text of ["STATUS:CONTINUE inspect the previous fixture", "STATUS:BLOCKED choose an implementation", "Work remains."]) {
+    const h = fakeClockHarness();
+    handshake(h.pi, { ctx: h.ctx, text: "A" });
+    const draft = draftMessage(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant(text)]), h.ctx));
+    assert.deepEqual(childContext(h, [draft]), [draft]);
+    handshake(h.pi, { ctx: h.ctx, text: "B" });
+    const done = assistant(DONE);
+    assert.deepEqual(childContext(h, [done, draft]), [done]);
+    assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([done, draft]), h.ctx), undefined);
+    h.pi.emit("session_shutdown", {}, h.ctx);
+  }
+});
+
+for (const end of ["reply", "withdraw", "completion"]) test(`child projection: ${end} retires only the applicable reply instructions, including after reload`, () => {
+  const h = fakeClockHarness({ canSend: true });
+  handshake(h.pi, { ctx: h.ctx });
+  h.observeStart("oracle-1");
+  const old = { ...blockingAsk("old"), content: "answer OLD" }, next = { ...blockingAsk("new"), content: "answer NEW" };
+  const deliver = message => {
+    h.pi.emit("message_start", { message }, h.ctx);
+    h.persisted.push(message.role === "custom" ? { ...message, type: "custom_message" } : { type: "message", message });
+  };
+  deliver(old); deliver(next);
+  const messages = [old, next, assistant("Working.")];
+  const bridge = draftMessage(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), h.ctx));
+  h.pi.emit("agent_settled", settleEvent(), { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, ...sessionView(messages) } });
+  const ticket = { ...h.pi.userMessages[0].message, role: "custom" };
+  assert.match(childContext(h, [bridge, ticket]).map(m => m.content).join("\n"), /replyTo: "old"/);
+  deliver(end === "reply" ? supervisorReply("old") : end === "withdraw" ? { ...supervisorReply("unused"), details: { pending: [next.details] } }
+    : { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] }, content: "current result" });
+  deliver(old); // duplicate steering, not a new blocking question
+  for (const reg of [h, fakeClockHarness({ entries: h.persisted })]) {
+    if (reg !== h) reg.pi.emit("session_start", { reason: "reload" }, reg.ctx);
+    assert.deepEqual(childContext(reg, [old, bridge, next, ticket, old]), end === "completion" ? [] : [next]);
+    reg.pi.emit("session_shutdown", {}, reg.ctx);
+  }
+});
+
+test("child projection: late and mixed completion batches cannot hide DONE or pass another request's preview", () => {
+  const h = fakeClockHarness();
+  handshake(h.pi, { ctx: h.ctx, text: "A" }); h.observeStart("run-a", "worker");
+  handshake(h.pi, { ctx: h.ctx, text: "B" }); h.observeStart("run-b", "worker");
+  const a = { runId: "run-a", agent: "worker", status: "completed" }, b = { ...a, runId: "run-b" };
+  const notice = (runs, content) => ({ role: "custom", customType: "subagent-notify", details: { runs }, content });
+  const done = assistant(DONE), late = notice([a], "STALE-A");
+  const current = notice([b], "CURRENT-B");
+  assert.deepEqual(childContext(h, [late, current]), [current]);
+  for (const [runs, body] of [[[a,b], "1. worker\nSTALE-A\n\n2. worker\nCURRENT-B"], [[b,a], "1. worker\nCURRENT-B\n\n2. worker\nSTALE-A"]]) {
+    const [filtered] = childContext(h, [notice(runs, `Background tasks completed (2): **worker**, **worker**\n\n${body}`)]);
+    assert.match(filtered.content, /CURRENT-B/);
+    assert.doesNotMatch(JSON.stringify(filtered), /STALE-A|run-a/);
+  }
+  const ambiguous = notice([a,b], "Background tasks completed (2): **worker**, **worker**\n\n1. worker\nSTALE-A\n\n2. worker\nFAKE-B\n\n2. worker\nCURRENT-B");
+  const [safe] = childContext(h, [ambiguous]);
+  assert.match(safe.content, /run-b/); // reconcile B rather than guess which preview is B's
+  assert.doesNotMatch(safe.content, /STALE-A|FAKE-B/);
+  assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([done, late]), h.ctx), undefined);
+  h.pi.emit("session_shutdown", {}, h.ctx);
+});
+
+test("child wake: a late native ask from the closed request is not a runnable instruction, including on reload", () => {
+  const first = fakeClockHarness({ canSend: true });
+  const ctx = first.ctx, done = assistant(DONE), ask = blockingAsk("late");
+  handshake(first.pi, { ctx, text: "A" });
+  first.observeStart("oracle-1");
+  first.pi.emit("agent_settled", settleEvent(), { ...ctx, sessionManager: { ...ctx.sessionManager, ...sessionView([done]) } });
+  for (const h of [first, fakeClockHarness({ canSend: true, entries: first.persisted })]) {
+    if (h !== first) h.pi.emit("session_start", { reason: "reload" }, h.ctx);
+    h.pi.emit("message_start", { message: ask }, h.ctx);
+    const messages = [done, ask];
+    assert.deepEqual(handlerFor(h.pi, "context")({ messages }, h.ctx)?.messages ?? messages, [done]);
+    assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), h.ctx), undefined);
+    assert.deepEqual(h.pi.userMessages, []);
+    h.pi.emit("session_shutdown", {}, h.ctx);
+  }
+});
+
+test("child wake: a failed status RPC can be retried on fresh child activity, but positive exit cannot", async () => {
+  for (const failure of ["execution_failed", "no_active_session", "terminal"]) {
+    let active = false, calls = 0;
+    const h = fakeClockHarness({ canSend: true, envelope: req => {
+      calls++;
+      return { version: 1, method: "status", requestId: req.requestId,
+        ...(active || failure === "terminal" ? { success: true, data: rpcTargetedReply(req.params.runId, active ? "running" : "failed") }
+          : { success: false, error: { code: failure } }) };
+    } });
+    const ctx = childTurn(h);
+    h.observeStart("oracle-1");
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.advance(WAIT_VERIFICATION_MS + WAIT_RECHECK_MS);
+    assertChildReconciliation(h.pi);
+    h.pi.emit("message_start", { message: { role: "custom", ...h.pi.userMessages[0].message } }, ctx);
+    active = true;
+    const priorCalls = calls;
+    h.bus.emit(mod.OBSERVED_RUN_TERMINAL_TOPIC, { runId: "oracle-1", status: "started", childId: "step:1" });
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    assert.equal(calls - priorCalls, failure === "terminal" ? 0 : 1, failure);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child wake: reload keeps an unanswered ask runnable but cannot undo a journaled exact reply", () => {
+  const first = fakeClockHarness();
+  first.observeStart("oracle-1");
+  const ask = blockingAsk("ask");
+  first.persisted.push({ type: "custom_message", customType: ask.customType, details: ask.details });
+  for (const answered of [false, true]) {
+    if (answered) first.persisted.push({ type: "custom", customType: "subagent_supervisor_reply",
+      data: { requestId: "ask", runId: "oracle-1", agent: "oracle", childIndex: 0, message: "Use the existing grant.", createdAt: 100 },
+    });
+    const h = fakeClockHarness({ entries: first.persisted, canSend: true });
+    const last = assistant("Waiting for verified child output.");
+    const messages = answered ? [ask, last] : [last]; // Compaction can remove the only visible copy of the request ID.
+    const ctx = { ...h.ctx, sessionManager: { ...sessionView(messages), getBranch: h.branch } };
+    h.pi.emit("session_start", { reason: "reload" }, ctx);
+    if (answered) {
+      assert.deepEqual(h.pi.userMessages, []);
+      assert.equal(h.bus.rpcRequests.length, 1, "the obsolete projected ask cannot undo the journaled answer");
+    } else {
+      assert.match(h.pi.userMessages[0]?.text ?? "", /subagent_supervisor.*replyTo: "ask"/s);
+      assert.deepEqual(h.bus.rpcRequests, []);
+    }
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child wake: manual compaction defers a missed recovery until reopen (including failure or normal delivery)", async () => {
+  for (const end of ["session_compact", "session_compact_failed", "delivered", "replaced"]) {
+    const h = fakeClockHarness({ canSend: true, states: () => null });
+    const ctx = childTurn(h);
+    h.observeStart("oracle-1");
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.pi.emit("session_before_compact", { reason: "manual" }, ctx);
+    ctx.isIdle = () => false;
+    h.advance(WAIT_VERIFICATION_MS + 2 * WAIT_RECHECK_MS);
+    assert.deepEqual(h.pi.userMessages, []);
+    assert.equal(h.pendingTimers(), 0);
+    if (end === "delivered") h.persisted.push({ type: "custom_message", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } });
+    if (end === "replaced") handshake(h.pi, { ctx, text: "replacement" });
+    ctx.isIdle = () => true;
+    h.pi.emit(end === "session_compact_failed" ? end : "session_compact", { reason: "manual" }, ctx);
+    assert.deepEqual(h.pi.userMessages, [], "the host still rejects sends during the completion hook");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (end === "delivered" || end === "replaced") assert.deepEqual(h.pi.userMessages, [], end);
+    else assertChildReconciliation(h.pi);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child wake: real tool or child activity can recheck a timed-out owner, never a delivered one", async () => {
+  for (const evidence of ["tool", "transition"]) {
+    let live = false;
+    const h = fakeClockHarness({ canSend: true, states: () => live ? "running" : null });
+    const ctx = childTurn(h);
+    h.observeStart("oracle-1");
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.advance(WAIT_VERIFICATION_MS);
+    assertChildReconciliation(h.pi);
+    h.pi.emit("before_agent_start", {}, ctx); // a new run alone is not a receipt
+    const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(ctx.sessionManager.buildSessionProjection().messages), ctx);
+    assert.equal(await before(), undefined);
+    h.pi.emit("message_start", { message: { role: "custom", ...h.pi.userMessages[0].message } }, ctx);
+    assert.equal((await before())?.continue, true);
+    h.advance(4 * WAIT_RECHECK_MS);
+    assert.equal(h.bus.rpcRequests.length, 1, "no retries without new evidence");
+    live = true;
+    const activity = () => evidence === "tool"
+      ? h.pi.emit("message_start", { message: { role: "toolResult", toolName: "read", isError: false, content: [] } }, ctx)
+      : h.bus.emit(mod.OBSERVED_RUN_TERMINAL_TOPIC, { runId: "oracle-1", childId: "step:1", status: "started" });
+    activity();
+    assert.equal(await before(), undefined);
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    h.advance(WAIT_VERIFICATION_MS);
+    assert.equal(h.bus.rpcRequests.length, 2, evidence);
+    assert.equal(h.pendingTimers(), 1, "fresh proof armed only one watchdog");
+    h.pi.emit("message_start", { message: { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } } }, ctx);
+    activity();
+    assert.equal((await before())?.continue, true, "a delivered completion never gets another verification");
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("child wake: a non-delivering or superseded run never claims a markerless boundary", async () => {
+  for (const kind of ["old request", "workflow", "foreign"]) {
+    const h = fakeClockHarness({ canSend: true });
+    const ctx = childTurn(h);
+    h.observeStart("oracle-1", "worker", undefined, kind === "workflow" ? { parentWorkflowRunId: "flow" }
+      : kind === "foreign" ? { sessionFile: "another-session" } : {});
+    if (kind === "old request") handshake(h.pi, { ctx, text: "new request" });
+    const result = await handlerFor(h.pi, "agent_before_settle")(boundaryEvent(ctx.sessionManager.buildSessionProjection().messages), ctx);
+    assert.equal(result?.continue, true, kind);
+    assert.deepEqual(h.bus.rpcRequests, [], kind);
+  }
+});
+
+test("child wake: headless and disabled sessions do not verify or send automatic child recovery", () => {
+  for (const mode of ["print", "rpc", "json", "disabled"]) {
+    const h = fakeClockHarness({ canSend: true, env: mode === "disabled" ? { PI_MAX_CONTINUATIONS: "0" } : {} });
+    const ctx = { ...childTurn(h), mode: mode === "disabled" ? "tui" : mode };
+    h.observeStart("oracle-1");
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    stopChild(h, "oracle-1");
+    h.advance(3 * WAIT_RECHECK_MS);
+    assert.deepEqual(h.bus.rpcRequests, [], mode);
+    assert.deepEqual(h.pi.userMessages, [], mode);
+  }
+});
 
 test("S2: provenance is PERSISTED for an observed START, and records no permit", () => {
   const h = fakeClockHarness();
@@ -6447,10 +7045,7 @@ test("S2: restored provenance from a FOREIGN session is rejected", () => {
 });
 
 test("S2: the idle recheck keeps a still-live owner silent across 72 fake hours", () => {
-  // A long-horizon scenario: verify once, then advance 72 hours. The single
-  // recheck fires at ~60s, finds the owner live, and does NOT notify. Later
-  // rechecks are not re-armed (exactly one), so the 72h advance produces no
-  // notice and no runaway timers.
+  // An owner may outlive the first check. Revalidation stays silent and bounded.
   const h = fakeClockHarness();
   h.observeStart("oracle-1");
   const capture = captureStdout();
@@ -6464,7 +7059,9 @@ test("S2: the idle recheck keeps a still-live owner silent across 72 fake hours"
     assert.deepEqual(capture.chunks, [], "the initial verification stays silent");
     h.advance(72 * 60 * 60 * 1000);
     assert.deepEqual(capture.chunks, [], "a continuously-live owner stays silently waited on");
-    assert.equal(h.pendingTimers(), 0, "no timer leaks across the long advance");
+    assert.equal(h.pendingTimers(), 1, "only one watchdog remains after three days");
+    h.pi.emit("session_shutdown", {}, h.ctx);
+    assert.equal(h.pendingTimers(), 0);
   } finally {
     capture.restore();
   }
@@ -6505,7 +7102,7 @@ test("S2: a stale reply cannot resurrect a superseded verification", () => {
       sessionManager: { buildSessionProjection: () => ({ messages: [WAIT_ON("oracle-1")] }), getBranch: h.branch },
     });
     // Supersede with fresh genuine input BEFORE the window expires.
-    h.pi.emit("input", { type: "input", text: "carry on", source: "interactive" }, h.ctx);
+    handshake(h.pi, { text: "carry on", ctx: h.ctx });
     h.advance(60 * 60 * 1000);
     assert.deepEqual(capture.chunks, [], "a superseded verification never notifies");
   } finally {
@@ -6955,7 +7552,8 @@ test("D2: an ABSENT identity still fails closed (never a match)", () => {
       sessionManager: { buildSessionProjection: () => ({ messages: [WAIT_ON("oracle-1")] }) },
     });
     timers.filter((t) => t.ms === WAIT_VERIFICATION_MS).forEach((t) => t.run());
-    assert.deepEqual(capture.chunks, [OSC_UNVERIFIED_WAIT], "no identity can never prove a WAIT");
+    assert.deepEqual(capture.chunks, [], "no false user attention");
+    assertChildReconciliation(pi); // Missing identity cannot authorize silent waiting.
   } finally {
     capture.restore();
   }
@@ -7351,11 +7949,8 @@ test("C4: a superseded WAIT's DELAYED reply cannot silence the new WAIT", async 
     assert.deepEqual(capture.chunks, [], "a superseded reply must not notify");
     // B never answers: its no-answer guard must still fire.
     timers.filter((t) => t.ms === WAIT_VERIFICATION_MS).forEach((t) => t.run());
-    assert.deepEqual(
-      capture.chunks,
-      [OSC_UNVERIFIED_WAIT],
-      "WAIT B must not be silenced by WAIT A's late reply",
-    );
+    assert.deepEqual(capture.chunks, []);
+    assertChildReconciliation(pi); // WAIT B must not inherit WAIT A's stale reply.
   } finally {
     capture.restore();
   }
@@ -7924,7 +8519,7 @@ test("R6-6: a reload during a LATER request does not revive previous-request cor
 
   // Request B on the SAME harness: a genuine interactive input opens the NEXT
   // request generation and persists it, with no run witnessed in B.
-  first.pi.emit("input", { type: "input", text: "new ask", source: "interactive" }, first.ctx);
+  handshake(first.pi, { text: "new ask", ctx: first.ctx });
   const latestGeneration = mod.latestPersistedGeneration(first.persisted, mod.currentRuntimeInstanceId());
   assert.ok(latestGeneration !== null, "a request generation is persisted");
   assert.ok(
@@ -8212,7 +8807,7 @@ test("CORR11/NEW-1 (R4): the R9-2 non-continuing scope gate is unchanged by the 
   // same-domain generation from an earlier registration is present in the
   // branch, followed by the current registration's fresh generations.
   const first = fakeClockHarness({ states: () => "complete", files });
-  first.pi.emit("input", { type: "input", text: "go", source: "interactive" }, first.ctx);
+  handshake(first.pi, { text: "go", ctx: first.ctx });
   first.observeStart("oracle-1", "oracle", dir.dir);
   const domain = mod.currentRuntimeInstanceId();
   const branch = [
@@ -8253,9 +8848,9 @@ test("CORR12/NEW-1: a superseded registration's numerically equal epoch cannot r
 
   // A: witness the run at epoch 1, then a genuine interrupt advances to epoch 2.
   const first = fakeClockHarness({ states: () => "complete", files });
-  first.pi.emit("input", { type: "input", text: "go", source: "interactive" }, first.ctx);
+  handshake(first.pi, { text: "go", ctx: first.ctx });
   first.observeStart("oracle-1", "oracle", dir.dir);
-  first.pi.emit("input", { type: "input", text: "new ask", source: "interactive" }, first.ctx);
+  handshake(first.pi, { text: "new ask", ctx: first.ctx });
 
   // B: non-continuing startup on the carried branch, writing epoch 1 again.
   const fresh = fakeClockHarness({ states: () => "complete", entries: first.persisted, files });
@@ -8451,9 +9046,9 @@ test("CORR13: a pre-CORR12 (legacy) branch reload does not resurrect superseded 
 
   // A: witness the run at epoch 1, then a genuine interrupt advances to epoch 2.
   const first = fakeClockHarness({ states: () => "complete", files });
-  first.pi.emit("input", { type: "input", text: "go", source: "interactive" }, first.ctx);
+  handshake(first.pi, { text: "go", ctx: first.ctx });
   first.observeStart("oracle-1", "oracle", dir.dir);
-  first.pi.emit("input", { type: "input", text: "new ask", source: "interactive" }, first.ctx);
+  handshake(first.pi, { text: "new ask", ctx: first.ctx });
 
   // B: non-continuing startup on the carried branch, writing epoch 1 again.
   const fresh = fakeClockHarness({ states: () => "complete", entries: first.persisted, files });
@@ -9076,7 +9671,7 @@ test("F5: input, navigation and settlement each free the recheck timer and liste
   // These three are genuine CANCELLATION boundaries: nothing new is armed, so
   // any surviving timer or listener is a leak.
   const lifecycle = [
-    ["input", (h) => h.pi.emit("input", { type: "input", source: "interactive" }, h.ctx)],
+    ["delivered input", (h) => handshake(h.pi, { ctx: h.ctx })],
     ["navigation", (h) => h.pi.emit("session_tree", { type: "session_tree" }, h.ctx)],
     ["settlement", (h) => h.pi.emit("agent_settled", settleEvent(), { ...h.ctx, sessionManager: sessionView([assistant("done\n\nSTATUS:DONE")]) })],
   ];
@@ -9727,6 +10322,327 @@ test("R7-1: an ordinary single-run START still corroborates (the over-rejection 
   }
 });
 
+test("a same-process reload recovers an undelivered child exit, but never an already delivered one", () => {
+  const first = fakeClockHarness();
+  first.observeStart("oracle-1");
+  stopChild(first, "oracle-1");
+  for (const delivered of [false, true]) {
+    const h = fakeClockHarness({ entries: first.persisted, canSend: true });
+    const messages = [user("run checks")];
+    if (delivered) messages.push({ role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } });
+    messages.push(assistant("Work is still in progress."));
+    const ctx = { ...h.ctx, sessionManager: { ...sessionView(messages), getBranch: h.branch } };
+    h.pi.emit("session_start", { reason: "reload" }, ctx);
+    h.advance(WAIT_RECHECK_MS * 2);
+    if (delivered) assert.deepEqual(h.pi.userMessages, []);
+    else assertChildReconciliation(h.pi);
+  }
+});
+
+test("a delivered generic reminder is runnable after an earlier DONE", async () => {
+  const h = fakeClockHarness({ canSend: true });
+  const reminder = { role: "custom", customType: "session-supervisor:reminder:v1", content: "Inspect the reminder." };
+  const messages = [user("earlier request"), assistant(DONE), reminder];
+  h.pi.emit("message_start", { message: reminder }, h.ctx);
+  assert.equal((await handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), h.ctx))?.continue, true);
+});
+
+test("a passive note cannot undo this turn's DONE or verified user stop", async () => {
+  const note = { role: "custom", customType: "audit-note", content: "STATUS:CONTINUE not an instruction" };
+  for (const text of [DONE, BLOCKED_USER("oracle-1", "dep-1")]) {
+    const dir = makeAsyncDir({ dir: "/async/oracle-1", result: oracleResult({ dependencyId: "dep-1" }) });
+    const h = fakeClockHarness({ files: dir.files, canSend: true });
+    h.observeStart("oracle-1", "oracle", dir.dir);
+    const messages = [user("request"), assistant(text), note];
+    const ctx = { ...h.ctx, sessionManager: sessionView(messages) };
+    const capture = captureStdout();
+    try {
+      assert.equal(await handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx), undefined);
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.deepEqual(h.pi.userMessages, []);
+      assert.deepEqual(capture.chunks, [OSC_NOTIFY]);
+      messages.push(user("next request"), note);
+      h.pi.emit("message_start", { message: messages.at(-2) }, ctx);
+      assert.equal(await handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx), undefined);
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.deepEqual(h.pi.userMessages, [], "a note after an unanswered user turn cannot restart the old answer");
+    } finally { capture.restore(); }
+  }
+});
+
+test("reload restores child receipts from the branch and never revives an interrupted request", () => {
+  const note = { role: "custom", customType: "audit-note", content: "context only" };
+  for (const state of ["pending", "delivered", "interrupted"]) {
+    const first = fakeClockHarness({ canSend: true });
+    handshake(first.pi, { ctx: first.ctx });
+    first.observeStart("oracle-1");
+    if (state === "delivered") first.persisted.push({ type: "custom_message", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } });
+    if (state === "interrupted") first.pi.emit("agent_settled", { aborted: true }, childTurn(first));
+    first.pi.emit("session_shutdown", {}, first.ctx);
+    const h = fakeClockHarness({ entries: first.persisted, canSend: true, states: () => null });
+    const ctx = { ...h.ctx, sessionManager: { ...sessionView([user("request"), assistant("Checking."), note]), getBranch: h.branch } };
+    h.pi.emit("session_start", { reason: "reload" }, ctx);
+    h.advance(2 * WAIT_RECHECK_MS);
+    if (state === "pending") assertChildReconciliation(h.pi);
+    else assert.deepEqual(h.pi.userMessages, [], state);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+// Use Pi's actual transformer, prompt expansion and message construction without
+// initializing a user session, looking up credentials or issuing a provider request.
+function installedSdkRoot() {
+  if (process.env.PI_SDK_ROOT) return process.env.PI_SDK_ROOT;
+  const cli = process.env.PATH?.split(delimiter).map(dir => join(dir, "pi")).find(existsSync);
+  if (!cli) return;
+  const real = realpathSync(cli);
+  const target = real.endsWith(".js") ? real : readFileSync(real, "utf8").match(/^# cmd-shim-target=(.+)$/m)?.[1];
+  if (!target) return;
+  for (let dir = dirname(realpathSync(target)); dir !== dirname(dir); dir = dirname(dir)) {
+    const pkg = join(dir, "package.json");
+    if (existsSync(pkg) && JSON.parse(readFileSync(pkg, "utf8")).name === "@earendil-works/pi-coding-agent") return dir;
+  }
+}
+const supervisorSdk = installedSdkRoot();
+
+// Keep the real completion producer subscribed through draft commit and model conversion.
+// The host owns its own continuation flag; it is not a supervisor send or bridge.
+for (const producerFirst of [false, true]) test(`installed Pi: retained completion notifier ${producerFirst ? "before" : "after"} the supervisor`, {
+  skip: (!supervisorSdk || !realTopics) && "Pi SDK and pi-subagents required",
+}, async t => {
+  const { AgentSession, ExtensionRunner, SessionManager } = await import(join(supervisorSdk, "dist/index.js"));
+  const { convertToLlm } = await import(join(supervisorSdk, "dist/core/messages.js"));
+  const { default: notify, createCompletionSendRegistry } = await import(join(dirname(realTopics.sharedDir), "runs/background/notify.js"));
+  for (const scenario of ["stale progress", "current progress", "superseded", "mixed", "silent current"]) await t.test(scenario, async t => {
+    const h = fakeClockHarness({ canSend: true }), sm = SessionManager.inMemory(tmpdir()), ctx = { ...h.ctx, sessionManager: sm };
+    const plugin = { handlers: new Map() }, raw = [];
+    const on = (event, handler) => { plugin.handlers.set(event, [handler]); return () => plugin.handlers.delete(event); };
+    const producer = notify({ on, events: h.bus, isHeld: () => false, sendMessage: msg => { raw.push(msg); return false; } },
+      { currentSessionId: sm.getSessionId(), completionOwnerId: "fixture" }, { sendRegistry: createCompletionSendRegistry() });
+    producer.bindSession(sm);
+    t.after(() => { producer.dispose(); h.pi.emit("session_shutdown", {}, ctx); });
+    h.pi.appendEntry = (type, data) => sm.appendCustomEntry(type, data);
+    const runner = Object.assign(Object.create(ExtensionRunner.prototype), { extensions: producerFirst ? [plugin, h.pi] : [h.pi, plugin],
+      createContext: () => ctx, emitError: e => assert.fail(e.error) });
+    const host = Object.assign(Object.create(AgentSession.prototype), { sessionManager: sm, _cwd: tmpdir(), _extensionRunner: runner,
+      _pendingCustomMessages: [], _entryIdsByMessage: new WeakMap(), _eventListeners: new Set(), _lastActivityOutcome: "completed",
+      agent: { state: {}, hasQueuedMessages: () => false, peekQueuedMessages: () => [] } });
+    const append = message => {
+      h.pi.emit("message_start", { message }, ctx);
+      if (message.role === "custom") sm.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+      else sm.appendMessage(message);
+      producer.messageStarted(message);
+    };
+    const start = id => h.bus.emit(mod.OBSERVED_RUN_START_TOPIC, { runId: id, agent: "worker", sessionId: sm.getSessionId() });
+    const deliver = (id, summary) => producer.deliver({ id, runId: id, agent: "worker", success: true, sessionId: sm.getSessionId(), completionOwnerId: "fixture", summary });
+    append(user("Request A")); start("run-a"); append(user("Request B"));
+    if (scenario !== "superseded" && scenario !== "stale progress") start("run-b");
+    append(assistant(DONE));
+    const modelContext = async () => convertToLlm(await runner.emitContext(sm.buildSessionProjection().messages));
+    if (scenario.endsWith("progress")) {
+      const current = scenario === "current progress";
+      // Pi may append a context-only notice at turn end without extension message_start.
+      await host.sendCustomMessage({ customType: "subagent_supervisor_request", display: true, content: "Informational progress.",
+        details: { runId: current ? "run-b" : "run-a", expectsReply: false, reason: "progress_update" } }, { triggerTurn: false });
+      assert.equal(JSON.stringify(await modelContext()).includes("Informational progress."), current);
+      assert.equal(await host._runBeforeSettleBoundary(), false);
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.deepEqual(h.pi.userMessages, []);
+      assert.equal(h.pendingTimers(), 0);
+      return;
+    }
+    const completions = [];
+    if (scenario !== "silent current") completions.push(deliver("run-a", "STALE-A"));
+    if (scenario !== "superseded") completions.push(deliver("run-b", "CURRENT-B"));
+    producer.flush(); assert.ok((await Promise.all(completions)).every(Boolean));
+    assert.equal(raw.length, 1); assert.equal(raw[0].details.runs.length, completions.length);
+    append({ role: "custom", ...raw[0] });
+    if (scenario === "silent current") append(assistant("")); // real notifier retries a silent result turn
+    assert.equal(await host._runBeforeSettleBoundary(), true);
+    const journal = sm.getBranch().filter(e => e.type === "custom_message");
+    const wire = await modelContext();
+    assert.doesNotMatch(JSON.stringify(wire), /STALE-A/);
+    if (scenario === "superseded") {
+      assert.ok(journal.some(e => e.customType === "subagent-completion-unanswered"), "the foreign producer actually committed its reminder");
+      assert.equal(journal.some(e => e.customType === mod.BRIDGE_CUSTOM_TYPE), false);
+      assert.deepEqual(wire.at(-1).content, assistant(DONE).content, "no runnable instruction to handle A survives model conversion");
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.deepEqual(h.pi.userMessages, []);
+    } else {
+      assert.match(JSON.stringify(wire), /CURRENT-B/);
+      assert.equal(wire.at(-1).role, "user", "a current result still has runnable input, including after a silent reply");
+    }
+  });
+});
+
+test("installed Pi preserves input identity across skill/template expansion, consumed inputs and image normalization", {
+  skip: !supervisorSdk && "Pi SDK not installed",
+}, async () => {
+  const { AgentSession, ExtensionRunner } = await import(join(supervisorSdk, "dist/index.js"));
+  const filePath = fileURLToPath(new URL("./fixtures/pi-working-cold.md", import.meta.url));
+  const skill = { name: "example", baseDir: dirname(filePath), filePath };
+  const h = fakeClockHarness();
+  const ctx = h.ctx, pi = h.pi, messages = [assistant("Still working.")];
+  const before = () => handlerFor(pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue;
+  const expanded = `<skill name="example" location="${filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${readFileSync(filePath, "utf8").trim()}\n</skill>`;
+  const runner = Object.assign(Object.create(ExtensionRunner.prototype), {
+    extensions: [pi, { handlers: new Map([["input", [event => {
+      if (event.source === "extension" && event.text === expanded) return { action: "handled" };
+      if (event.text === "shortcut") return { action: "transform", text: "/skill:example" };
+    }]]]) }], createContext: () => ctx, getCommand: () => undefined, emitError: error => assert.fail(error.message),
+  });
+  const session = Object.assign(Object.create(AgentSession.prototype), {
+    _extensionRunner: runner, _baseSystemPromptOptions: { selectedTools: [] }, _pendingNextTurnMessages: [],
+    agent: { state: { model: { provider: "offline" }, tools: [], messages: [] } }, _modelRuntime: { hasConfiguredAuth: () => true },
+    _resourceLoader: { getSkills: () => ({ skills: [skill] }), getPrompts: () => ({ prompts: [{ name: "resume", content: "Continue $1" }] }) },
+    _preparePromptAndToolLoadout: () => undefined,
+    _normalizePromptImages: async images => ({ images, hints: images.length ? ["normalized"] : [] }),
+  });
+  // Replacement by a consumed preflight with the exact future expansion is the original bug.
+  for (const [command, expected, count] of [["shortcut", expanded, 0], ["/resume now", "Continue now", 1], ["/skill:example", expanded, 2]]) {
+    pi.emit("agent_settled", { aborted: true }, ctx);
+    assert.equal(await session._preparePrompt(expanded, { source: "extension" }), undefined);
+    const images = Array.from({ length: count }, (_, i) => ({ type: "image", data: String(i), mimeType: "image/png" }));
+    const trigger = await session._preparePrompt(command, { source: "interactive", images: count ? images : undefined });
+    assert.equal(trigger.prompt, expected);
+    assert.deepEqual(trigger.images, images, "every attachment survives the transform");
+    const [message] = await session._prepareRun(trigger);
+    assert.equal(before(), undefined, "an accepted but not delivered replacement cannot undo an abort");
+    assert.equal(message.content[0].text, expected + (count ? "\n\nnormalized" : ""));
+    assert.deepEqual(message.content.slice(1), images);
+    pi.emit("message_start", { message }, ctx);
+    assert.equal(before(), true, "delivery starts a fresh human request with continuation enabled");
+  }
+  pi.emit("agent_settled", { aborted: true }, ctx);
+  let queued;
+  session._isAgentRunActive = true;
+  Object.assign(session, { _steeringMessages: [], _emitQueueUpdate() {} });
+  session.agent.steer = message => { queued = message; };
+  await session.steer("/resume now"); // Steer bypasses before_agent_start and does not preserve the array.
+  pi.emit("message_start", { message: queued }, ctx);
+  assert.equal(before(), undefined, "source-free queued text cannot clear a confirmed abort");
+  pi.emit("session_shutdown", {}, ctx);
+});
+
+test("installed manual compaction abort preserves continuation; a real user abort stops it", {
+  skip: (!supervisorSdk || !realTopics) && "Pi SDK and pi-subagents required",
+}, async () => {
+  const { AgentSession } = await import(join(supervisorSdk, "dist/index.js"));
+  const { installCompactionInterruptionCapture } = await import(join(realTopics.sharedDir, "compaction-interruption.js"));
+  class LocalSession extends AgentSession {}
+  installCompactionInterruptionCapture(LocalSession);
+  for (const manual of [true, false]) {
+    const h = fakeClockHarness(), messages = [assistant("Checking.")];
+    const ctx = { ...UI, sessionManager: sessionView(messages), isIdle: () => true };
+    const emit = (name, event) => h.pi.emit(name, event, ctx);
+    handshake(h.pi, { ctx });
+    const session = Object.assign(Object.create(LocalSession.prototype), {
+      sessionManager: ctx.sessionManager, _isAgentRunActive: true,
+      agent: { state: { model: undefined }, abort() {} }, _emit() {},
+      waitForIdle: async () => {
+        assert.equal(session._agentRunAbortRequested, true);
+        emit("agent_before_settle", boundaryEvent(messages, { outcome: "aborted" }));
+        emit("agent_settled", { aborted: true });
+        session._isAgentRunActive = false;
+      },
+      _emitSessionCompactFailed: event => emit("session_compact_failed", event),
+    });
+    if (manual) {
+      // No model: native compact fails its preparation, so even session_before_compact never fires.
+      await assert.rejects(session.compact(), /model/i);
+      await new Promise(resolve => setTimeout(resolve, 1));
+    } else {
+      await session.abort();
+    }
+    assert.equal(h.persisted.some(entry => entry.customType === "session-supervisor:interrupted-request"), !manual);
+    assert.equal(emit("agent_before_settle", boundaryEvent(messages))[0]?.continue, manual ? true : undefined);
+    emit("session_shutdown", {});
+  }
+});
+
+test("only delivered human input after an abort releases it, including across reload", () => {
+  for (const delivery of ["extension", "transformed", "lost-origin", "pre-abort", "unknown-source", "consumed-extension", "human"]) {
+    const first = fakeClockHarness({ canSend: true });
+    handshake(first.pi, { ctx: first.ctx });
+    const input = (source, text) => first.pi.emit("input", { source, text }, first.ctx)[0]?.images;
+    let images = delivery === "pre-abort" ? input("interactive", "next") : undefined;
+    first.pi.emit("agent_settled", { aborted: true }, childTurn(first));
+    if (delivery === "consumed-extension") input("extension", "next");
+    if (delivery !== "pre-abort") images = input(delivery === "extension" ? "extension" : delivery === "unknown-source" ? undefined : "interactive", "next");
+    if (delivery === "lost-origin") images = []; // A later handler explicitly replaced the identity.
+    const text = delivery === "transformed" ? "transformed next" : "next";
+    first.pi.emit("before_agent_start", { messageType: "user", prompt: text, images }, first.ctx);
+    first.pi.emit("message_start", { message: user(text) }, first.ctx);
+    first.pi.emit("session_shutdown", {}, first.ctx);
+    const h = fakeClockHarness({ entries: first.persisted, canSend: true });
+    const ctx = childTurn(h), messages = ctx.sessionManager.buildSessionProjection().messages;
+    h.pi.emit("session_start", { reason: "reload" }, ctx);
+    const resumed = ["human", "transformed", "consumed-extension"].includes(delivery);
+    assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue, resumed ? true : undefined, delivery);
+    h.pi.emit("session_shutdown", {}, ctx);
+  }
+});
+
+test("queueing replacement input does not transfer the running turn's timers or child", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const ctx = h.ctxFor(PARENT_UUID);
+  const job = id => ({ id, prompt: `check ${id}`, delayMs: 1000, waitForResult: true });
+  handshake(h.pi, { ctx, text: "request A" });
+  await schedule(h, job("first"));
+  // May be queued, transformed or consumed by another handler: not yet a delivery.
+  h.pi.emit("input", { source: "interactive", text: "request B", streamingBehavior: "followUp" }, ctx);
+  // A native child notice can reach A before the queued human follow-up drains.
+  h.pi.emit("message_start", { message: { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "A-child" }] } } }, ctx);
+  await schedule(h, job("late")); // still A's turn
+  const pending = h.tasksFor(PARENT_UUID);
+  assert.deepEqual(pending.map(task => task.id), ["first", "late"]);
+  assert.equal(pending[0].wakeRequest, pending[1].wakeRequest);
+  h.pi.emit("message_start", { message: user("transformed B") }, ctx);
+  assert.deepEqual(h.tasksFor(PARENT_UUID), []);
+  h.advance(1000);
+  assert.deepEqual(h.injected, []);
+
+  const child = fakeClockHarness({ canSend: true });
+  child.pi.emit("input", { source: "rpc", text: "replace A", streamingBehavior: "steer" }, child.ctx);
+  child.observeStart("oracle-1");
+  child.pi.emit("message_start", { message: user("replace A") }, child.ctx);
+  const current = childTurn(child);
+  assert.equal(handlerFor(child.pi, "agent_before_settle")(boundaryEvent(current.sessionManager.buildSessionProjection().messages), current)?.continue, true);
+});
+
+test("a selected reminder's send guard lasts until its native wake arrives", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const ctx = h.ctxFor(PARENT_UUID);
+  const messages = [assistant("Still checking.")];
+  const before = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+  let wake;
+  h.pi.sendMessage = message => { wake = message; };
+  await schedule(h, { id: "job", prompt: "inspect original job", delayMs: 50, waitForResult: true });
+  h.advance(50);
+  assert.equal(before(), undefined, "a sent wake is still being observed for delivery");
+  h.pi.emit("message_start", { message: { role: "custom", ...wake } }, ctx);
+  assert.equal(before()?.continue, true, "delivery releases the old send guard");
+});
+
+test("a cold resume cannot start a model turn from a retained WAIT marker", () => {
+  const first = fakeClockHarness();
+  first.observeStart("oracle-1");
+  const previous = mod.currentRuntimeInstanceId();
+  try {
+    mod.setRuntimeInstanceIdForTests("rt-after-process-restart");
+    const h = fakeClockHarness({ entries: first.persisted, canSend: true });
+    const ctx = { ...h.ctx, sessionManager: { ...sessionView([WAIT_ON("oracle-1")]), getBranch: h.branch } };
+    h.pi.emit("session_start", { reason: "resume" }, ctx);
+    h.advance(2 * WAIT_RECHECK_MS);
+    assert.deepEqual(h.pi.userMessages, [], "the next supplied request owns cold reconciliation");
+    assert.deepEqual(h.bus.rpcRequests, [], "no live ownership transferred to this process");
+  } finally { mod.setRuntimeInstanceIdForTests(previous); }
+});
+
 test("R8-1: a SAME-process reload re-establishes an OUTSTANDING WAIT", () => {
   // R8-1/AC-F2-3: Pi's reload path emits ONLY `session_start` - never a fresh
   // `agent_settled`. The handler cancelled the WAIT artifacts and restored
@@ -9740,7 +10656,7 @@ test("R8-1: a SAME-process reload re-establishes an OUTSTANDING WAIT", () => {
   const reloaded = fakeClockHarness({ entries: first.persisted });
   reloaded.pi.emit("session_start", { type: "session_start", reason: "reload" }, {
     ...reloaded.ctx,
-    sessionManager: sessionView([WAIT_ON("oracle-1")]),
+    sessionManager: { ...sessionView([WAIT_ON("oracle-1")]), getBranch: reloaded.branch },
   });
   // The reload itself must leave an ACTIVE obligation behind: a fresh RPC
   // request or an armed verification window. Nothing pending is the R8-1 defect.
@@ -9882,10 +10798,10 @@ test("PG7: a BLOCKED settlement cancels an in-flight unanswered recheck", () => 
     assert.ok(h.pendingTimers() > 0, "the recheck window is armed");
     assert.ok(h.liveRpcListeners() > 0, "the recheck listener is subscribed");
 
-    // A BLOCKED settlement must clean up exactly like DONE/unknown.
+    // A valid BLOCKED settlement cancels the child watch.
     h.pi.emit("agent_settled", settleEvent(), {
       ...h.ctx,
-      sessionManager: sessionView([assistant("I cannot proceed.\n\nSTATUS:BLOCKED repository write access")]),
+      sessionManager: sessionView([assistant("Delivery unavailable.\n\nSTATUS:BLOCKED external owner=registry Artifact cannot be fetched until the outage ends.")]),
     });
 
     assert.equal(h.pendingTimers(), 0, "no timer survives a BLOCKED settlement");
@@ -10057,7 +10973,7 @@ test("R9-1: a reload/resume carried-WAIT verification is a TUI-ONLY effect", () 
   tui.pi.emit(
     "session_start",
     { type: "session_start", reason: "reload" },
-    { ...tui.ctx, sessionManager: sessionView([WAIT_ON("oracle-1")]) },
+    { ...tui.ctx, sessionManager: { ...sessionView([WAIT_ON("oracle-1")]), getBranch: tui.branch } },
   );
   assert.equal(tui.bus.rpcRequests.length, 1, "a TUI reload still verifies the carried WAIT");
   assert.equal(tui.bus.rpcRequests[0].method, "status", "via the read-only status method");
@@ -10081,7 +10997,7 @@ test("R9-2: restoration is continue-scope only; a non-continuing session_start r
     const dir = makeAsyncDir({ dir: "/async/oracle-1", result: oracleResult({ dependencyId: "dep-1" }) });
     const files = new Map(dir.files);
     const first = fakeClockHarness({ states: () => "complete", files });
-    first.pi.emit("input", { type: "input", text: "go", source: "interactive" }, first.ctx);
+    handshake(first.pi, { text: "go", ctx: first.ctx });
     first.observeStart("oracle-1", "oracle", dir.dir);
     const record = first.persisted.find((e) => e.customType === mod.PROVENANCE_CUSTOM_TYPE);
     assert.ok(record, "the first load persisted provenance for the observed run");
@@ -10134,22 +11050,20 @@ test("R9-3: a prior stop's notification does not suppress a resumed WAIT's failu
   const h = fakeClockHarness({ states: () => "running" });
   const capture = captureStdout();
   try {
-    // A generic prior stop (e.g. a DONE boundary) emits the attention notice.
-    h.pi.emit("agent_settled", settleEvent(), {
-      ...h.ctx,
-      sessionManager: sessionView([assistant("All done.\n\nSTATUS:DONE")]),
-    });
+    // Suspend one unfinished request, then finish a different session. Its DONE
+    // must stay closed; resuming the first request must not inherit its notice.
+    handshake(h.pi, { ctx: h.ctx, text: "Start the first job." });
+    const firstBranch = h.branch().slice();
+    const waiting = { ...h.ctx, sessionManager: { ...sessionView([WAIT_ON("orphan-1")]), getBranch: () => firstBranch } };
+    const other = { ...h.ctx, sessionFile: OTHER_SESSION, sessionId: OTHER_UUID,
+      sessionManager: sessionView([assistant(DONE)]) };
+    h.pi.emit("session_start", { reason: "new" }, other);
+    h.pi.emit("agent_settled", settleEvent(), other);
     assert.deepEqual(capture.chunks, [OSC_NOTIFY], "the prior stop notifies once");
 
-    // Resume: a continuing session_start opens a new epoch.
-    h.pi.emit("session_start", { type: "session_start", reason: "resume" }, h.ctx);
-
-    // An unowned WAIT: no provenance, so the bounded verification never proves
-    // the wake path and must emit its own notice.
-    h.pi.emit("agent_settled", settleEvent(), {
-      ...h.ctx,
-      sessionManager: sessionView([WAIT_ON("orphan-1")]),
-    });
+    // No new human input resets the dedup: the resume itself must do so.
+    h.pi.emit("session_start", { reason: "resume" }, waiting);
+    h.pi.emit("agent_settled", settleEvent(), waiting);
     h.advance(WAIT_VERIFICATION_MS);
     assert.deepEqual(
       capture.chunks,
@@ -10187,7 +11101,7 @@ test("R9-3: a prior stop's notification does not suppress a resumed WAIT's failu
 //   R6 an EMPTY list item's content column is marker width + 1  (F5)
 //   R7 a PHANTOM container's fence closes on a dedenting closer (F2b/F2d/F3b)
 // Every live row asserts `{continue:true, entries:1}` through the REAL
-// settle-time proposal; every dead row asserts no marker and no proposal.
+// step-specific proposal; every dead row asserts no declaration and only generic recovery.
 // ---------------------------------------------------------------------------
 
 test("CORR38 R1: a NON-ASCII whitespace line is paragraph CONTENT, not a blank line (both directions)", async () => {
@@ -10203,7 +11117,7 @@ test("CORR38 R1: a NON-ASCII whitespace line is paragraph CONTENT, not a blank l
   ]) {
     const dead = ["> p", body, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(dead)), "unknown", `${label}: NBSP continues the quote => DEAD`);
-    assert.equal(await isExcluded(pi, dead), true, `${label}: no proposal for a swallowed declaration`);
+    assert.equal(await isExcluded(pi, dead), true, `${label}: no declared step for a swallowed declaration`);
   }
   // DISCRIMINATING COMPANION: a genuinely blank line still ends the quote.
   const blank = ["> p", "", "STATUS:CONTINUE p"].join("\n");
@@ -10220,7 +11134,7 @@ test("CORR38 R2: FOUR-column indentation after a quoted paragraph is INDENTED CO
   for (const [label, tag] of [["html", "<div>"], ["thematic", "---"], ["heading", "# H"]]) {
     const dead = ["> p", `>     ${tag}`, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(dead)), "unknown", `${label}: 4-col indent is code => DEAD`);
-    assert.equal(await isExcluded(pi, dead), true, `${label}: no proposal`);
+    assert.equal(await isExcluded(pi, dead), true, `${label}: no declared step`);
   }
   // DISCRIMINATING COMPANION: up to THREE columns still interrupts.
   const live = ["> p", ">    # H", "STATUS:CONTINUE p"].join("\n");
@@ -10237,7 +11151,7 @@ test("CORR38 R3: an EMPTY or start!=1 list marker cannot interrupt, and a NEW ma
   for (const [label, marker] of [["bare-bullet", "+"], ["ordered-2", "2."], ["ordered-2-space", "2. "]]) {
     const dead = ["> p", `> ${marker}`, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(dead)), "unknown", `${label}: cannot interrupt => DEAD`);
-    assert.equal(await isExcluded(pi, dead), true, `${label}: no proposal`);
+    assert.equal(await isExcluded(pi, dead), true, `${label}: no declared step`);
   }
   // DISCRIMINATING COMPANION: a start-at-1 ordered marker WITH content DOES
   // interrupt the paragraph, so the heading it opens leaves the declaration
@@ -10264,7 +11178,7 @@ test("CORR38 R4: block-start eligibility is RELATIVE to the paragraph's containe
   // bare/start!=1 marker is still a lazy continuation (DEAD).
   const dead = ["text", "5. x", "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(dead)), "unknown", "a top-level paragraph is not interrupted by 5.");
-  assert.equal(await isExcluded(pi, dead), true, "no proposal");
+  assert.equal(await isExcluded(pi, dead), true, "no declared step");
 });
 
 test("CORR38 R5: an HTML type-4 terminator is read on CONTAINER-STRIPPED content, not the raw line", async () => {
@@ -10334,7 +11248,7 @@ test("CORR38 R7: a BLANK after a thematic break / setext underline / empty item 
   for (const [dl, d] of DELIMS) {
     const real = ["- " + d + "text", "  example", d + d + d + "text", "", "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(real)), "unknown", `${dl}: a real container re-opens the fence`);
-    assert.equal(await isExcluded(pi, real), true, `${dl}: no proposal`);
+    assert.equal(await isExcluded(pi, real), true, `${dl}: no declared step`);
   }
 });
 
@@ -10353,7 +11267,7 @@ test("CORR39 R1: an NBSP-only QUOTED leaf is paragraph CONTENT, so a declaration
   // A20: NBSP as the FIRST quoted leaf.
   const dead = [">" + nb, "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(dead)), "unknown", "an NBSP-only quoted leaf is a paragraph => DEAD");
-  assert.equal(await isExcluded(pi, dead), true, "no proposal for a swallowed declaration");
+  assert.equal(await isExcluded(pi, dead), true, "no declared step for a swallowed declaration");
   // COMPANION 1 (the asymmetry that is the whole point): an ordinary SPACE as
   // the first leaf is BLANK, so no paragraph opens and the declaration is
   // document level => LIVE.
@@ -10364,7 +11278,7 @@ test("CORR39 R1: an NBSP-only QUOTED leaf is paragraph CONTENT, so a declaration
   // paragraph content, so the declaration stays DEAD.
   const deadCont = ["> p", nb, "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(deadCont)), "unknown", "an NBSP continuation line keeps the quote open => DEAD");
-  assert.equal(await isExcluded(pi, deadCont), true, "no proposal");
+  assert.equal(await isExcluded(pi, deadCont), true, "no declared step");
   // COMPANION 3: a genuinely blank line ends the quote => LIVE.
   const blankLive = ["> p", "", "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(blankLive)), "continue", "a real blank line ends the quote => LIVE");
@@ -10380,7 +11294,7 @@ test("CORR39 R1: an NBSP-only QUOTED leaf is paragraph CONTENT, so a declaration
   for (const [dl, d] of DELIMS) {
     const fenced = ["> -", `>   ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(fenced)), "unknown", `${dl}: the quote/list fence re-opens at document level => DEAD`);
-    assert.equal(await isExcluded(pi, fenced), true, `${dl}: no proposal for a declaration inside a document-level fence`);
+    assert.equal(await isExcluded(pi, fenced), true, `${dl}: no declared step for a declaration inside a document-level fence`);
   }
 });
 
@@ -10423,15 +11337,15 @@ test("CORR41 R1: an HTML tag name followed by Unicode whitespace still opens the
   // through `markdownBlank` would have broken BOTH of these.
   const cont = ["> p", nb, "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(cont)), "unknown", "an NBSP continuation keeps the quote open => DEAD");
-  assert.equal(await isExcluded(pi, cont), true, "no proposal");
+  assert.equal(await isExcluded(pi, cont), true, "no declared step");
   const firstLeaf = [">" + nb, "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(firstLeaf)), "unknown", "an NBSP-only first leaf is a paragraph => DEAD");
-  assert.equal(await isExcluded(pi, firstLeaf), true, "no proposal");
+  assert.equal(await isExcluded(pi, firstLeaf), true, "no declared step");
   // COMPANION 3 (type-7 must NOT interrupt): a COMPLETE tag line is not a type-6
   // block, so the `\s` restoration must not have widened the type-7 case.
   const type7 = ["> p", "> <x>", "STATUS:CONTINUE p"].join("\n");
   assert.equal(mod.declaredStatusOf(assistant(type7)), "unknown", "a type-7 tag line stays a lazy continuation => DEAD");
-  assert.equal(await isExcluded(pi, type7), true, "no proposal");
+  assert.equal(await isExcluded(pi, type7), true, "no declared step");
 });
 
 // --- CORR42: container lifetime normalization (DEFECTS A23, A24) --------------
@@ -10452,11 +11366,11 @@ test("CORR42 R1: an initially empty REAL item OWNS its fence, so a dedenting clo
   for (const [dl, d] of DELIMS) {
     const text = ["-", `  ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(text)), "unknown", `${dl}: the item owns the fence, the closer re-opens it => DEAD`);
-    assert.equal(await isExcluded(pi, text), true, `${dl}: no proposal inside the re-opened document fence`);
+    assert.equal(await isExcluded(pi, text), true, `${dl}: no declared step inside the re-opened document fence`);
     // COMPANION A: the width-2 empty item `-  ` behaves identically.
     const wide = ["-  ", `  ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(wide)), "unknown", `${dl}: \`-  \` is still an initially empty real item => DEAD`);
-    assert.equal(await isExcluded(pi, wide), true, `${dl}: no proposal`);
+    assert.equal(await isExcluded(pi, wide), true, `${dl}: no declared step`);
     // COMPANION B (the F5 false negative this must not regress): the same head
     // with NO closer line leaves the fence OPEN across the item's exit, so the
     // declaration dedents out and IS a document paragraph.
@@ -10485,7 +11399,7 @@ test("CORR42 R2: a thematic break and a setext underline open NO item, so their 
     for (const [label, head] of [["thematic-break", "* * *"], ["setext-underline", "H\n-"]]) {
       const openText = [...head.split("\n"), `  ${d}text`, "STATUS:CONTINUE p"].join("\n");
       assert.equal(mod.declaredStatusOf(assistant(openText)), "unknown", `${label} ${dl}: no item => the document fence holds the declaration => DEAD`);
-      assert.equal(await isExcluded(pi, openText), true, `${label} ${dl}: no proposal`);
+      assert.equal(await isExcluded(pi, openText), true, `${label} ${dl}: no declared step`);
       // With a closer the document-level fence closes and the declaration is a
       // document paragraph.
       const closedText = [...head.split("\n"), `  ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
@@ -10497,7 +11411,7 @@ test("CORR42 R2: a thematic break and a setext underline open NO item, so their 
     // LAZY CONTINUATION of that paragraph => DEAD.
     const quoted = ["> * * *", `>   ${d}text`, `> ${d}`, "> more", "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(quoted)), "unknown", `${dl}: the real quote survives and lazily continues => DEAD`);
-    assert.equal(await isExcluded(pi, quoted), true, `${dl}: no proposal for a lazy continuation of a quoted paragraph`);
+    assert.equal(await isExcluded(pi, quoted), true, `${dl}: no declared step for a lazy continuation of a quoted paragraph`);
   }
 });
 
@@ -10516,12 +11430,12 @@ test("CORR43 R1: an initially empty item that ACQUIRES a child is real for good,
   for (const [dl, d] of DELIMS) {
     const acquired = ["-", "  child", "", `  ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(acquired)), "unknown", `${dl}: the acquired-child item survives the blank => DEAD`);
-    assert.equal(await isExcluded(pi, acquired), true, `${dl}: no proposal inside the re-opened document fence`);
+    assert.equal(await isExcluded(pi, acquired), true, `${dl}: no declared step inside the re-opened document fence`);
     // COMPANION A (the discriminating contrast): an item that was NEVER empty
     // has the SAME AST shape and must agree.
     const nonEmpty = ["- child", "", `  ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(nonEmpty)), "unknown", `${dl}: a never-empty item => DEAD`);
-    assert.equal(await isExcluded(pi, nonEmpty), true, `${dl}: no proposal`);
+    assert.equal(await isExcluded(pi, nonEmpty), true, `${dl}: no declared step`);
     // COMPANION B (the A23/R7 control this must not regress): an item that stays
     // CHILDLESS is still ended by the blank, so the fence is document level and
     // the closer merely closes it.
@@ -10532,7 +11446,7 @@ test("CORR43 R1: an initially empty item that ACQUIRES a child is real for good,
     // closer re-opens it (the CORR42 R1 row, unchanged by this fix).
     const owns = ["-", `  ${d}text`, d + d + d, "STATUS:CONTINUE p"].join("\n");
     assert.equal(mod.declaredStatusOf(assistant(owns)), "unknown", `${dl}: no blank => the item owns the fence => DEAD`);
-    assert.equal(await isExcluded(pi, owns), true, `${dl}: no proposal`);
+    assert.equal(await isExcluded(pi, owns), true, `${dl}: no declared step`);
   }
 });
 
@@ -10558,7 +11472,7 @@ test("CORR44 R1: a CONTAINER-RELATIVE blank ends a still-childless item but not 
   for (const [dl, d] of DELIMS) {
     for (const [label, text] of [["A29 `>   `", deadQuoted(d)], ["A29 `>`", deadQuotedBlank(d)]]) {
       assert.equal(mod.declaredStatusOf(assistant(text)), "unknown", `${dl} ${label}: the empty item ends => the declaration is a QUOTED paragraph => DEAD`);
-      assert.equal(await isExcluded(pi, text), true, `${dl} ${label}: no proposal`);
+      assert.equal(await isExcluded(pi, text), true, `${dl} ${label}: no declared step`);
     }
     for (const [label, text] of [["A30 `>`", liveDoc(d)], ["A30 `>   `", liveDocSpaces(d)]]) {
       assert.equal(mod.declaredStatusOf(assistant(text)), "continue", `${dl} ${label}: a child-bearing item survives => the declaration is DOCUMENT level => LIVE`);
@@ -10597,7 +11511,7 @@ test("CORR51 R1: a THOUSANDS-deep quoted nesting still resolves a genuine CONTIN
 test("CORR51 R2: a declaration genuinely INSIDE an open fence at comparable depth is still EXCLUDED", async () => {
   // The fix must not trade the false negative above for a FALSE POSITIVE. A
   // declaration that sits INSIDE an open fence at the same nesting depth is not a
-  // declaration at all; it must read `unknown` and propose no continuation. This
+  // declaration at all; it must read `unknown` and not dictate a next step. This
   // is the direction that a too-eager traversal could break.
   const pi = armed();
   for (const depth of [2000, 10000, 20000]) {
@@ -10607,7 +11521,7 @@ test("CORR51 R2: a declaration genuinely INSIDE an open fence at comparable dept
     const open = "> ".repeat(depth) + "```text\n> STATUS:CONTINUE p";
     const marker = mod.readDeclaredMarker(assistant(open));
     assert.notEqual(marker?.status, "continue", `${depth}-deep: an inside-fence line is not a declaration`);
-    assert.equal(await isExcluded(pi, open), true, `${depth}-deep: no proposal inside the open fence`);
+    assert.equal(await isExcluded(pi, open), true, `${depth}-deep: no declared step inside the open fence`);
     // Control: the same depth with the fence EXITED is LIVE (the R1 direction),
     // so the two rows discriminate rather than both reading the same answer.
     assert.equal(await isLive(pi, text), true, `${depth}-deep control: exiting the fence is LIVE`);
@@ -10762,7 +11676,7 @@ const snapshotKey = (sessionId) => createHash("sha256").update(sessionId, "utf8"
  * appending a delivered message to a per-session session JSONL so the transcript
  * reconciliation can correlate it. `dispose()` releases ownership and timers.
  */
-function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming = false } = {}) {
+function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming = false, events, readFile } = {}) {
   let now = 1_000_000;
   let seq = 0;
   const timers = [];
@@ -10780,18 +11694,15 @@ function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming =
     sessionFiles.set(sid, file);
     return file;
   };
-  /** Append one delivered user message to a session's persisted transcript. */
-  const persistUserMessage = (sid, text) => {
-    const file = sessionFileFor(sid);
-    mkdirSync(dirname(file), { recursive: true });
-    const row = {
-      type: "message",
-      id: `m${++seq}`,
-      message: { role: "user", content: [{ type: "text", text }], timestamp: now },
-    };
-    appendFileSync(file, `${JSON.stringify(row)}\n`);
+  const nativeMessages = new Map();
+  /** Persist the exact native row for a sent reminder; older hosts persisted a user message. */
+  const persistDelivery = (sid, text) => {
+    const native = nativeMessages.get(text);
+    const row = native ? { type: "custom_message", ...native } : transcriptRow("user", text);
+    appendFileSync(sessionFileFor(sid), `${JSON.stringify({ ...row, id: `m${++seq}` })}\n`);
   };
   const pi = makePi();
+  pi.events = events;
   const counter = { n: 0 };
   // `sendUserMessage` is an ACCESSOR: whatever stub a test installs is wrapped so
   // every API ATTEMPT is counted (not merely each delivered message). This lets a
@@ -10799,7 +11710,7 @@ function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming =
   let sendImpl = (text, options) => {
     injected.push(text);
     sentOptions.push(options);
-    persistUserMessage(lastSid, text);
+    persistDelivery(lastSid, text);
     return undefined;
   };
   Object.defineProperty(pi, "sendUserMessage", {
@@ -10815,8 +11726,16 @@ function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming =
       sendImpl = fn;
     },
   });
+  // The native API carries machine-only details separately from provider content.
+  // The shared transport stub drives refusal, delayed persistence and attempt counters.
+  pi.sendMessage = (msg, options) => {
+    const text = msg.details?.prompt ?? msg.content;
+    nativeMessages.set(text, msg);
+    return pi.sendUserMessage(text, options);
+  };
   mod.registerSessionSupervisor(pi, {
     tasksDir: baseDir,
+    readFile,
     now: () => now,
     schedule: (run, ms) => {
       // Faithful to Node: a delay above 2^31-1 ms is CLAMPED TO 1 MS, not
@@ -10919,7 +11838,8 @@ function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming =
     nowValue: () => now,
     tasksNow: () => now,
     timers,
-    persistUserMessage,
+    persistDelivery,
+    nativeMessages,
     sessionFileFor,
     emitCompactionStart,
     emitCompactionEnd,
@@ -10961,11 +11881,7 @@ const transcriptRow = (role, text) => ({
 });
 
 /** Schedule a reminder through the real `schedule_task` tool. */
-const schedule = (h, { id, prompt, delayMs, intervalMs }) => {
-  const args = { id, prompt, delayMs };
-  if (intervalMs !== undefined) args.intervalMs = intervalMs;
-  return h.runTool("schedule_task", args);
-};
+const schedule = (h, args) => h.runTool("schedule_task", args);
 
 test("FEATURE3: a one-shot task fires sendUserMessage once with the task id, then is removed from the store", async () => {
   const h = feature3Harness();
@@ -10985,14 +11901,508 @@ test("FEATURE3: a one-shot task fires sendUserMessage once with the task id, the
   h.dispose();
 });
 
-test("a remote job can settle BLOCKED external and resume on its reminder without an immediate continuation", async (t) => {
+test("remote wake: only an exact persisted receipt releases the stable id in the waking turn", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const ctx = h.ctxFor(PARENT_UUID);
+  h.pi.sendUserMessage = text => {
+    h.injected.push(text);
+    h.pi.emit("input", { source: "extension", text }, ctx);
+  };
+  const job = { id: "build", prompt: "Inspect build status.", delayMs: 10, waitForResult: true };
+  await schedule(h, job);
+  h.advance(10);
+  const [prompt] = h.injected;
+  h.pi.emit("before_agent_start", {}, ctx);
+  const message = { role: "custom", ...h.nativeMessages.get(prompt) };
+  h.pi.emit("message_start", { message }, ctx); // Pi persists AFTER message_end.
+  const list = async () => (await h.runTool("list_tasks", {})).details.tasks;
+  const file = h.sessionFileFor(PARENT_UUID);
+  const row = transcriptRow("user", prompt);
+  const oldBytes = readFileSync(h.pathFor(PARENT_UUID), "utf8");
+  const receipt = { type: "custom_message", ...h.nativeMessages.get(prompt) };
+  for (const wrong of [null, transcriptRow("assistant", prompt), transcriptRow("user", prompt), transcriptRow("user", prompt + " extra"),
+    { ...receipt, content: receipt.content + "x" }, { ...receipt, details: { ...receipt.details, request: "old" } },
+    { ...receipt, details: { ...receipt.details, prompt: "other" } }, { ...receipt, customType: "another-extension" },
+    { ...row, type: "custom" }, { ...row, message: { role: "user", content: [{ type: "image", text: prompt }] } },
+    { ...row, message: { role: "user", content: [...row.message.content, { type: "text", text: "extra" }] } }]) {
+    if (wrong) appendFileSync(file, JSON.stringify(wrong) + "\n");
+    assert.equal((await list())[0].status, "delivery_unconfirmed");
+    assert.equal((await schedule(h, job)).details.code, "task_exists");
+  }
+  h.persistDelivery(PARENT_UUID, prompt);
+  assert.deepEqual(await list(), [], "list observes completion before settlement");
+  assert.equal(readFileSync(h.pathFor(PARENT_UUID), "utf8"), oldBytes, "listing is read-only");
+  chmodSync(h.baseDir, 0o555);
+  try { assert.equal((await schedule(h, job)).details.code, "store_write_failed"); }
+  finally { chmodSync(h.baseDir, 0o755); }
+  assert.equal(readFileSync(h.pathFor(PARENT_UUID), "utf8"), oldBytes, "a failed replacement did not erase the old claim");
+  assert.equal((await schedule(h, job)).details.task.nextRunAtMs, h.nowValue() + 10);
+  h.advance(9);
+  assert.equal(h.attempts(), 1);
+  h.advance(1);
+  assert.equal(h.attempts(), 2);
+  assert.notEqual(occurrenceIdOf(h.injected[1]), occurrenceIdOf(prompt));
+  assert.equal((await list())[0].status, "delivery_unconfirmed", "the first receipt cannot clear the new occurrence");
+});
+
+test("remote wake: a queued ticket exposes instructions only in its owning request, including after rebook", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  const ctx = h.ctxFor(PARENT_UUID);
+  h.pi.emit("session_start", { reason: "startup" }, ctx);
+  const job = { id: "job", prompt: "Check A's job.", delayMs: 0, waitForResult: true };
+  await schedule(h, job);
+  h.advance(0);
+  const [prompt] = h.injected;
+  const ticket = { ...h.nativeMessages.get(prompt), role: "custom" };
+  assert.doesNotMatch(ticket.content, /Check A's job/);
+  const context = messages => handlerFor(h.pi, "context")({ messages }, ctx)?.messages ?? messages;
+  assert.equal(context([ticket])[0].content, prompt);
+  // Rebooking replaces the task record, not a previously delivered prompt in A's history.
+  h.pi.emit("message_start", { message: ticket }, ctx);
+  assert.equal((await schedule(h, { ...job, delayMs: 1000 })).details.status, "scheduled");
+  assert.equal(context([ticket])[0].content, prompt);
+  h.pi.emit("input", { source: "interactive", text: "B" }, ctx);
+  h.pi.emit("message_start", { message: user("B") }, ctx);
+  const b = { ...job, id: "B", delayMs: 5000, prompt: "Check B." };
+  await schedule(h, b);
+  h.pi.emit("before_agent_start", { messageType: "custom", message: ticket }, ctx);
+  h.pi.emit("message_start", { message: ticket }, ctx);
+  assert.deepEqual(context([ticket, user("B"), ticket]), [user("B")]);
+  assert.deepEqual(context([user(prompt)]), [user(prompt)], "human text is not a scheduler ticket");
+  assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant("B running.")]), ctx)?.continue, undefined,
+    "a stale ticket doesn't clear B's selected wake");
+});
+
+test("remote wake: a fresh registration cannot revive a closed ticket; an independent reminder can start new work", async t => {
+  for (const stop of [DONE, "STATUS:BLOCKED external owner=vendor Missing release information."]) {
+    const first = feature3Harness();
+    t.after(first.dispose);
+    const ctx = first.ctxFor(PARENT_UUID), messages = [user("A")];
+    ctx.sessionManager.buildSessionProjection = () => ({ messages });
+    first.pi.emit("session_start", { reason: "startup" }, ctx);
+    const job = { id: "check", prompt: "Inspect job A only.", delayMs: 0, waitForResult: true };
+    first.pi.sendUserMessage = () => {}; // queued, not delivered or persisted
+    await schedule(first, job);
+    await schedule(first, { id: "independent", prompt: "Check the other project.", delayMs: 20 });
+    first.advance(0);
+    const ticket = { role: "custom", ...[...first.nativeMessages.values()][0] };
+    assert.equal(ticket.details.kind, "task");
+    messages.push(assistant(stop));
+    const out = captureStdout(() => true);
+    try {
+      first.pi.emit("agent_settled", settleEvent(), ctx);
+      first.pi.emit("session_shutdown", { reason: "reload" }, ctx);
+      const next = feature3Harness({ tasksDir: first.baseDir });
+      t.after(next.dispose);
+      ctx.sessionManager.getBranch = () => [...first.pi.entries, ...next.pi.entries].map(e => ({ type: "custom", ...e }));
+      next.pi.emit("session_start", { reason: "reload" }, ctx);
+      const model = () => handlerFor(next.pi, "context")({ messages }, ctx)?.messages ?? messages;
+      next.pi.emit("before_agent_start", { messageType: "custom", message: ticket }, ctx);
+      next.pi.emit("message_start", { message: ticket }, ctx);
+      messages.push(ticket);
+      assert.deepEqual(model(), messages.slice(0, -1), "no instructions from the closed objective reach model context");
+      assert.equal(handlerFor(next.pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue, undefined);
+      next.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.equal(next.attempts(), 0, "no supervisor continuation or recovery submission");
+      // A host can already have started a model call for its queued message. Its
+      // output isn't a new objective and must not restart the continuation loop.
+      messages.push(assistant("I could inspect that job."));
+      assert.equal(handlerFor(next.pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue, undefined);
+      next.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.equal(next.attempts(), 0);
+      next.advance(20);
+      const reminder = { role: "custom", ...next.nativeMessages.get(next.injected[0]) };
+      assert.match(reminder.content, /Check the other project/);
+      next.pi.emit("message_start", { message: reminder }, ctx);
+      messages.push(reminder);
+      assert.equal(model().at(-1), reminder);
+      assert.ok(!model().some(m => m.content === ticket.details.prompt));
+      const follow = await schedule(next, { ...job, id: "next", prompt: "Check the new job." });
+      assert.equal(follow.details.status, "scheduled");
+      next.advance(0);
+      const newTicket = { role: "custom", ...next.nativeMessages.get(next.injected.at(-1)) };
+      assert.notEqual(newTicket.details.request, ticket.details.request, "the new work cannot reopen old request authority");
+      messages.push(newTicket);
+      assert.equal(model().at(-1).content, newTicket.details.prompt);
+    } finally { out.restore(); }
+  }
+});
+
+test("remote wake: a check due while the model works waits for settlement instead of queuing behind its final answer", async t => {
+  for (const text of [DONE, "Still waiting for the build."]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    let idle = false;
+    const messages = [assistant(text)], ctx = { ...h.ctxFor(PARENT_UUID), isIdle: () => idle };
+    ctx.sessionManager.buildSessionProjection = () => ({ messages });
+    h.pi.emit("session_start", { reason: "startup" }, ctx);
+    await schedule(h, { id: "build", prompt: "Check A only.", delayMs: 1, waitForResult: true });
+    h.advance(1);
+    assert.equal(h.attempts(), 0, "a busy host would immediately drain the follow-up before reading DONE");
+    const out = captureStdout(() => true);
+    try {
+      assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue, undefined);
+      assert.equal(h.attempts(), 0);
+      idle = true;
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.equal(h.attempts(), text === DONE ? 0 : 1);
+    } finally { out.restore(); }
+  }
+});
+
+const terminalOutput = [
+  { ...assistantWithParts([{ type: "toolCall", id: "out", name: "structured_output", arguments: {} }]), stopReason: "toolUse" },
+  { role: "toolResult", toolCallId: "out", toolName: "structured_output", content: [], isError: false },
+];
+const unfinishedBuild = assistant("The build is still running.");
+const failedBuildTurn = { ...assistant(""), stopReason: "error" };
+
+for (const [ending, response, outcome, allowed] of [
+  ["terminal tool", terminalOutput, "completed", false],
+  ["boundary error with no error in projection", [unfinishedBuild], "error", false],
+  ["settled-only provider error", [failedBuildTurn], undefined, false],
+  ["unfinished assistant", [unfinishedBuild], "completed", true],
+]) {
+  for (const delayMs of [1, 2]) {
+    test(`remote wake: F003 ${ending}, check due ${delayMs === 1 ? "while busy" : "after settle"}`, async t => {
+      const h = feature3Harness();
+      t.after(h.dispose);
+      let idle = false;
+      const ctx = { ...h.ctxFor(PARENT_UUID), isIdle: () => idle };
+      ctx.sessionManager.buildSessionProjection = () => ({ messages: response });
+      h.pi.emit("session_start", { reason: "startup" }, ctx);
+      await schedule(h, { id: "build", prompt: "Inspect the build.", delayMs, waitForResult: true });
+      await schedule(h, { id: "generic", prompt: "Independent reminder.", delayMs: 3 });
+      h.advance(1);
+      assert.equal(h.attempts(), 0);
+      const capture = captureStdout(() => true);
+      try {
+        if (outcome) assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(response, { outcome }), ctx), undefined);
+        assert.equal(h.attempts(), 0);
+        idle = true; // Pi clears the busy flag before dispatching settled.
+        h.pi.emit("agent_settled", settleEvent(), ctx);
+        assert.equal(h.attempts(), Number(allowed && delayMs === 1), "settled must apply the veto before pumping");
+        h.advance(1);
+        assert.equal(h.attempts(), Number(allowed), "a future timer cannot bypass the veto");
+        h.advance(1);
+        assert.equal(h.attempts(), Number(allowed) + 1);
+        assert.match(h.injected.at(-1), envelopePrompt("generic", "Independent reminder."));
+        if (allowed) assert.match(h.injected[0], envelopePrompt("build", "Inspect the build."));
+      } finally { capture.restore(); }
+    });
+  }
+}
+
+for (const [state, projection, allowed] of [
+  ["settled on tool", terminalOutput, false],
+  ["boundary outcome error", [user("A")], false],
+  ["unobserved failed response", [failedBuildTurn], false],
+  ["unobserved aborted response", [{ ...assistant(""), stopReason: "aborted" }], false],
+  ["successful response after earlier error", [failedBuildTurn, unfinishedBuild], true],
+  ["active tool", terminalOutput, true],
+  ["active user", [user("A")], true],
+  ["new generation after veto", [user("B")], true],
+]) {
+  test(`remote wake: F003 fresh registration restores only a live booking: ${state}`, async t => {
+    const first = feature3Harness();
+    t.after(first.dispose);
+    const ctx = first.ctxFor(PARENT_UUID);
+    const job = { id: "build", prompt: "Inspect the build.", delayMs: 2, waitForResult: true };
+    first.pi.emit("session_start", { reason: "startup" }, ctx);
+    await schedule(first, job);
+    const capture = captureStdout(() => true);
+    try {
+      if (state === "settled on tool" || state === "new generation after veto") {
+        ctx.sessionManager.buildSessionProjection = () => ({ messages: terminalOutput });
+        first.pi.emit("agent_settled", settleEvent(), ctx);
+      } else if (state === "boundary outcome error") {
+        handlerFor(first.pi, "agent_before_settle")(boundaryEvent([unfinishedBuild], { outcome: "error" }), ctx);
+        ctx.sessionManager.buildSessionProjection = () => ({ messages: [unfinishedBuild] });
+        first.pi.emit("agent_settled", settleEvent(), ctx);
+      }
+      if (state === "new generation after veto") {
+        handshake(first.pi, { text: "B", ctx });
+        assert.equal((await schedule(first, job)).details.status, "scheduled");
+      }
+      first.pi.emit("session_shutdown", { reason: "reload" }, ctx);
+      const next = feature3Harness({ tasksDir: first.baseDir });
+      t.after(next.dispose);
+      ctx.sessionManager.getBranch = () => [...first.pi.entries, ...next.pi.entries].map(e => ({ type: "custom", ...e }));
+      ctx.sessionManager.buildSessionProjection = () => ({ messages: projection });
+      next.pi.emit("session_start", { reason: "reload" }, ctx);
+      next.advance(2);
+      assert.equal(next.attempts(), Number(allowed));
+      if (allowed) assert.match(next.injected[0], envelopePrompt(job.id, job.prompt));
+      else {
+        // The observed veto still applies after compaction hides its original response.
+        ctx.sessionManager.buildSessionProjection = () => ({ messages: [] });
+        next.pi.emit("session_start", { reason: "reload" }, ctx);
+        next.advance(0);
+        assert.equal(next.attempts(), 0, "a later reload cannot re-arm the old booking");
+      }
+    } finally { capture.restore(); }
+  });
+}
+
+test("remote wake: F003 a deferred native ticket cannot carry instructions past a veto, even across reload", async t => {
+  const first = feature3Harness();
+  t.after(first.dispose);
+  const ctx = first.ctxFor(PARENT_UUID);
+  first.pi.emit("session_start", { reason: "startup" }, ctx);
+  first.pi.sendUserMessage = () => {}; // sendCustomMessage accepted the ticket; delivery and receipt are deferred.
+  await schedule(first, { id: "build", prompt: "Inspect the build.", delayMs: 0, waitForResult: true });
+  first.advance(0);
+  const ticket = { role: "custom", ...[...first.nativeMessages.values()][0] };
+  const visible = h => handlerFor(h.pi, "context")({ messages: [ticket] }, ctx)?.messages ?? [ticket];
+  assert.equal(visible(first)[0].content, ticket.details.prompt);
+  const capture = captureStdout(() => true);
+  try {
+    ctx.sessionManager.buildSessionProjection = () => ({ messages: terminalOutput });
+    first.pi.emit("agent_settled", settleEvent(), ctx);
+    assert.deepEqual(visible(first), [], "the already-submitted ticket cannot restart that work");
+    first.pi.emit("session_shutdown", { reason: "reload" }, ctx);
+    const next = feature3Harness({ tasksDir: first.baseDir });
+    t.after(next.dispose);
+    ctx.sessionManager.getBranch = () => [...first.pi.entries, ...next.pi.entries].map(e => ({ type: "custom", ...e }));
+    ctx.sessionManager.buildSessionProjection = () => ({ messages: [user("A")] });
+    next.pi.emit("session_start", { reason: "reload" }, ctx);
+    next.pi.emit("message_start", { message: ticket }, ctx);
+    assert.deepEqual(visible(next), [], "a fresh registration must also reject the old ticket");
+    assert.equal(next.attempts(), 0);
+  } finally { capture.restore(); }
+});
+
+test("remote wake: an already queued replacement defers the due check before submission", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  const ctx = { ...h.ctxFor(PARENT_UUID), hasPendingMessages: () => true };
+  h.pi.emit("session_start", { reason: "startup" }, ctx);
+  await schedule(h, { id: "old", prompt: "Check old job.", delayMs: 0, waitForResult: true });
+  h.advance(0);
+  assert.equal(h.attempts(), 0);
+  const b = user("Replacement");
+  h.pi.emit("message_start", { message: b }, ctx);
+  assert.deepEqual(persistedTasks(h), []);
+});
+
+test("remote wake: the active branch can confirm a receipt outside the file tail; no-session rejects result checks", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  const ctx = h.ctxFor(PARENT_UUID), branch = [];
+  ctx.sessionManager.getBranch = () => branch;
+  h.pi.emit("session_start", { reason: "startup" }, ctx);
+  const job = { id: "remote", prompt: "Inspect status.", delayMs: 0, waitForResult: true };
+  await schedule(h, job);
+  h.advance(0);
+  const native = h.nativeMessages.get(h.injected[0]);
+  const largeOutput = { type: "message", message: { role: "toolResult", content: [{ type: "image", data: "A".repeat(600_000) }] } };
+  appendFileSync(h.sessionFileFor(PARENT_UUID), JSON.stringify(largeOutput) + "\n");
+  assert.ok(!mod.readTranscriptTail(h.sessionFileFor(PARENT_UUID)).includes(native.content));
+  branch.push({ type: "custom_message", ...native }, largeOutput);
+  assert.equal((await schedule(h, job)).details.status, "scheduled");
+  const noFile = { ...h.ctxFor(OTHER_UUID), sessionFile: undefined };
+  h.pi.emit("session_start", { reason: "new" }, noFile);
+  assert.equal((await schedule(h, job)).details.code, "wake_unavailable");
+  assert.deepEqual(h.tasksFor(OTHER_UUID), []);
+});
+
+test("remote wake: a failed ordinary claim leaves unrelated timers armed; an unconfirmed ordinary send never parks the parent", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  const ctx = h.ctxFor(PARENT_UUID);
+  h.pi.emit("session_start", { reason: "startup" }, ctx);
+  const capture = captureStdout(() => true);
+  t.after(capture.restore);
+  await schedule(h, { id: "fail", prompt: "first", delayMs: 10 });
+  await schedule(h, { id: "later", prompt: "second", delayMs: 20 });
+  chmodSync(h.baseDir, 0o555);
+  try { h.advance(10); } finally { chmodSync(h.baseDir, 0o755); }
+  assert.deepEqual(capture.chunks, [OSC_NOTIFY]);
+  h.pi.sendUserMessage = () => {}; // One accepted native invocation with no queue or receipt.
+  h.advance(10);
+  assert.equal(h.attempts(), 1);
+  assert.deepEqual((await h.runTool("list_tasks", {})).details.tasks.map(t => t.status), ["paused", "delivery_unconfirmed"]);
+  assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant("Still working.")]), ctx)?.continue, true);
+  h.advance(4 * WAIT_RECHECK_MS);
+  assert.equal(h.attempts(), 1);
+});
+
+test("remote wake: reload preserves this turn's selection but not an earlier turn's booking", async t => {
+  for (const selected of [false, true]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    const ctx = h.ctxFor(PARENT_UUID);
+    ctx.sessionManager.getBranch = () => h.pi.entries.map(e => ({ type: "custom", ...e }));
+    h.pi.emit("session_start", { reason: "startup" }, ctx);
+    await schedule(h, { id: "later", prompt: "Check later.", delayMs: 14_400_000, waitForResult: true });
+    if (!selected) h.pi.emit("before_agent_start", {}, ctx);
+    h.pi.emit("session_start", { reason: "reload" }, ctx);
+    assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant("Still working.")]), ctx)?.continue,
+      selected ? undefined : true, "restoration separates booked timers from the current turn's selection");
+    assert.equal((await h.runTool("list_tasks", {})).details.tasks[0].status, "scheduled");
+  }
+});
+
+test("remote wake: a parked parent gets one receipt check and alert, never a second submission", async t => {
+  for (const outcome of ["consumed", "refused", "confirmed"]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    h.sessionStart(PARENT_UUID);
+    const ctx = h.ctxFor(PARENT_UUID);
+    const messages = [assistant("The build is running.")];
+    ctx.sessionManager.buildSessionProjection = () => ({ messages });
+    h.pi.sendUserMessage = text => {
+      h.pi.emit("input", { source: "extension", text }, ctx); // This event is pre-queue, not a receipt.
+      if (outcome === "refused") throw new Error("host refused");
+      if (outcome === "confirmed") h.persistDelivery(PARENT_UUID, text);
+    };
+    await schedule(h, { id: "remote", prompt: "Check the build.", delayMs: 100, waitForResult: true });
+    const capture = captureStdout(() => true);
+    try {
+      h.pi.emit("agent_settled", settleEvent(), ctx);
+      assert.equal(h.attempts(), 0, "the parent parked before the timer fired");
+      h.advance(100);
+      assert.equal(h.attempts(), 1);
+      assert.deepEqual(capture.chunks, []);
+      h.advance(WAIT_RECHECK_MS * 10); // No agent_settled or message_start will rescue a dropped injection.
+      assert.deepEqual(capture.chunks, outcome === "confirmed" ? [] : [OSC_NOTIFY], outcome);
+      assert.equal(h.timers.length, 0, "the receipt deadline is observational and bounded");
+      assert.equal(h.attempts(), 1, outcome);
+      if (outcome !== "confirmed") {
+        assert.ok(persistedTasks(h)[0].occurrenceId);
+        assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue, true,
+          "the dropped send no longer masks a later continuation");
+      }
+    } finally { capture.restore(); }
+  }
+});
+
+test("remote wake: receipt observation is fenced on request end, session change, shutdown and reload", async t => {
+  for (const end of ["cancel", "input", "tree", "switch", "shutdown", "reload"]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    h.sessionStart(PARENT_UUID);
+    const ctx = h.ctxFor(PARENT_UUID);
+    h.pi.sendUserMessage = () => {}; // durable claim, no persisted receipt
+    await schedule(h, { id: "old", prompt: "Check.", delayMs: 0, waitForResult: true });
+    h.advance(0);
+    const stale = h.timers.find(timer => timer.requested === WAIT_RECHECK_MS);
+    assert.ok(stale, end);
+    if (end === "cancel") await h.runTool("cancel_task", { id: "old" });
+    else if (end === "input") {
+      h.pi.emit("input", { source: "interactive", text: "Different work." }, ctx);
+      h.pi.emit("message_start", { message: user("Different work.") }, ctx);
+    } else if (end === "tree") h.pi.emit("session_tree", {}, ctx);
+    else if (end === "switch") h.sessionStart(OTHER_UUID);
+    else if (end === "shutdown") h.pi.emit("session_shutdown", {}, ctx);
+    else {
+      ctx.sessionManager.getBranch = () => h.pi.entries.map(e => ({ type: "custom", ...e }));
+      h.pi.emit("session_start", { reason: "reload" }, ctx);
+    }
+    const capture = captureStdout(() => true);
+    try {
+      stale.run();
+      assert.ok(!h.timers.includes(stale), end);
+      assert.deepEqual(capture.chunks, [], "a stale timer cannot page the wrong session or consume the new check");
+      h.advance(WAIT_RECHECK_MS * 2);
+      assert.deepEqual(capture.chunks, end === "reload" ? [OSC_NOTIFY] : [], end);
+      assert.equal(h.attempts(), 1, "restoring an observer is never replaying the claim");
+    } finally { capture.restore(); }
+  }
+});
+
+test("remote wake: a failed automatic claim cannot count as a wake or leave its parked parent silent", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const ctx = h.ctxFor(PARENT_UUID);
+  const messages = [assistant("The remote build is running.")];
+  ctx.sessionManager.buildSessionProjection = () => ({ messages });
+  const job = { id: "build", prompt: "Inspect build.", delayMs: 100, waitForResult: true };
+  await schedule(h, job);
+  const before = readFileSync(h.pathFor(PARENT_UUID), "utf8");
+  const capture = captureStdout(() => true);
+  try {
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    assert.deepEqual(capture.chunks, []);
+    chmodSync(h.baseDir, 0o555);
+    try { h.advance(100); } finally { chmodSync(h.baseDir, 0o755); }
+    assert.deepEqual(capture.chunks, [OSC_NOTIFY]);
+    assert.equal(h.timers.length, 0, "a write retry isn't a working reminder timer");
+    assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx)?.continue, true);
+    h.advance(86_400_000);
+    assert.equal(h.attempts(), 0);
+    assert.equal(readFileSync(h.pathFor(PARENT_UUID), "utf8"), before);
+    assert.equal((await h.runTool("list_tasks", {})).details.tasks[0].status, "paused");
+  } finally { capture.restore(); }
+});
+
+test("remote wake: failed reconciliation restores the exact claimed snapshot without adopting foreign bytes", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  await schedule(h, { id: "check", prompt: "Read the build state.", delayMs: 0, waitForResult: true });
+  await schedule(h, { id: "interval", prompt: "Remember.", delayMs: 0, intervalMs: 10 });
+  h.advance(0);
+  const original = persistedTasks(h);
+  assert.ok(original.every(task => task.occurrenceId));
+  h.writeSnapshot(PARENT_UUID, [{ id: "foreign", prompt: "Not ours.", nextRunAtMs: 0 }]);
+  const bytes = readFileSync(h.pathFor(PARENT_UUID), "utf8");
+  h.settle(PARENT_UUID); // Both receipts are exact, but committing them must fail atomically.
+  const listed = (await h.runTool("list_tasks", {})).details.tasks;
+  assert.deepEqual(listed, original.map(mod.taskView));
+  h.advance(1000);
+  assert.equal(h.attempts(), 2, "neither the old interval nor the foreign due task fires");
+  assert.equal(readFileSync(h.pathFor(PARENT_UUID), "utf8"), bytes);
+  assert.equal((await schedule(h, { id: "third", prompt: "New.", delayMs: 10 })).details.code, "store_unreadable");
+});
+
+test("remote wake: failed retirement preserves Oracle evidence and leaves only the retired check inert", async t => {
+  const dir = makeAsyncDir({ dir: "/async/oracle-build", result: oracleResult() });
+  const bus = makeBus(() => null);
+  const h = feature3Harness({ events: bus, readFile: dir.readFile });
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const ctx = h.ctxFor(PARENT_UUID);
+  bus.emit(mod.OBSERVED_RUN_START_TOPIC, { type: "subagent:async-started", version: 1, runId: "oracle-build", id: "oracle-build",
+    asyncDir: dir.dir, agent: "oracle", sessionFile: PARENT_SESSION, sessionId: PARENT_SESSION });
+  await schedule(h, { id: "bound", prompt: "Inspect.", delayMs: 100, waitForResult: true });
+  await schedule(h, { id: "generic", prompt: "Other reminder.", delayMs: 120 });
+  const bytes = readFileSync(h.pathFor(PARENT_UUID), "utf8");
+  const stale = h.timers.find(timer => timer.requested === 100);
+  const before = handlerFor(h.pi, "agent_before_settle");
+  const ask = () => before(boundaryEvent([assistant(BLOCKED_USER("oracle-build", "dep-1"))]), ctx);
+  const capture = captureStdout(() => true);
+  try {
+    chmodSync(h.baseDir, 0o555);
+    try { assert.equal(ask()?.continue, undefined); } finally { chmodSync(h.baseDir, 0o755); }
+    assert.deepEqual(capture.chunks, [OSC_NOTIFY]);
+    assert.equal(readFileSync(h.pathFor(PARENT_UUID), "utf8"), bytes);
+    assert.equal(ask()?.continue, undefined, "a second assessment still verifies the same witnessed Oracle");
+    assert.equal((await h.runTool("list_tasks", {})).details.tasks[0].status, "paused");
+    ctx.sessionManager.getBranch = () => h.pi.entries.map(e => ({ type: "custom", ...e }));
+    h.pi.emit("session_start", { reason: "reload" }, ctx); // even without a retained stop in the projection
+    h.advance(121);
+    stale.run();
+    assert.equal(h.attempts(), 1);
+    assert.match(h.injected[0], envelopePrompt("generic", "Other reminder."));
+  } finally { capture.restore(); }
+});
+
+test("remote wake: an explicitly selected one-shot owns an unmarked settle until its single delivery", async (t) => {
   const h = feature3Harness();
   t.after(h.dispose);
   h.sessionStart(PARENT_UUID);
   const prompt = "Check the status of build 42; do not resubmit it.";
-  const receipt = h.toolDetails(await schedule(h, { id: "build-42", prompt, delayMs: 60000 }));
+  const job = { id: "build-42", prompt, delayMs: 60000, waitForResult: true };
+  const receipt = h.toolDetails(await schedule(h, job));
   assert.equal(receipt.status, "scheduled");
-  const marker = assistant("STATUS:BLOCKED external owner=ci build 42 is running; check on reminder build-42");
+  const reused = h.toolDetails(await schedule(h, { ...job, delayMs: 300000 }));
+  assert.deepEqual(reused, receipt, "explicit reuse must not move the check or schedule another");
+  const marker = assistant("Build 42 is still running.");
   const ctx = h.ctxFor(PARENT_UUID);
   ctx.sessionManager.buildSessionProjection = () => ({ messages: [marker] });
   const capture = captureStdout(() => true);
@@ -11002,6 +12412,7 @@ test("a remote job can settle BLOCKED external and resume on its reminder withou
   assert.notEqual(result?.continue, true);
   assert.deepEqual(boundary.entries, []);
   h.pi.emit("agent_settled", settleEvent(), ctx);
+  assert.deepEqual(capture.chunks, [], "waiting for the selected check does not page the user");
   h.advance(59999);
   assert.deepEqual(h.injected, [], "neither settlement nor idle nudging polls early");
   h.advance(1);
@@ -11010,6 +12421,141 @@ test("a remote job can settle BLOCKED external and resume on its reminder withou
   h.settle(PARENT_UUID);
   h.advance(60000);
   assert.equal(h.injected.length, 1, "the one-shot does not become a polling loop");
+});
+
+test("remote wake: a check submitted by a timer or either hook owns the turn until delivery", async t => {
+  for (const sender of ["timer", "before-settle", "settled"]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    h.sessionStart(PARENT_UUID);
+    const ctx = h.ctxFor(PARENT_UUID);
+    const messages = [assistant("Build is running.")];
+    ctx.sessionManager.buildSessionProjection = () => ({ messages });
+    const job = { id: "build-42", prompt: "Check build 42.", delayMs: 0, waitForResult: true };
+    await schedule(h, job);
+    const boundary = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+    if (sender === "timer") h.advance(0);
+    if (sender === "settled") h.pi.emit("agent_settled", settleEvent(), ctx);
+    assert.equal(boundary()?.continue, undefined, sender);
+    h.pi.emit("agent_settled", settleEvent(), ctx);
+    assert.equal(h.injected.length, 1, "no competing nudge before the reminder reaches the model");
+    assert.match(h.injected[0], envelopePrompt(job.id, job.prompt));
+    h.pi.emit("message_start", { message: { role: "custom", ...h.nativeMessages.get(h.injected[0]) } }, ctx);
+    assert.equal(boundary()?.continue, true, "the new partial answer must not inherit the old send");
+  }
+});
+
+test("remote wake: only an explicitly selected, still-armed one-shot owns this turn", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const ctx = h.ctxFor(PARENT_UUID);
+  const ready = () => handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant("Working.")]), ctx)?.continue === true;
+  const job = { id: "build-42", prompt: "Check build 42 only.", delayMs: 5000 };
+  await schedule(h, job);
+  await schedule(h, { ...job, id: "other", intervalMs: 8000 });
+  assert.equal((await schedule(h, { ...job, id: "invalid", intervalMs: 8000, waitForResult: true })).isError, true);
+  assert.equal((await schedule(h, { ...job, prompt: "Check a different build.", waitForResult: true })).isError, true);
+  await h.runTool("list_tasks", {});
+  assert.equal(ready(), true, "unrelated, recurring and merely listed reminders do not suppress ready work");
+  assert.equal((await schedule(h, { ...job, waitForResult: true })).isError, undefined);
+  assert.equal(ready(), false, "an exact existing one-shot was reused");
+  h.pi.emit("before_agent_start", { type: "before_agent_start" }, ctx);
+  assert.equal(ready(), true, "a new working turn has not selected this check");
+  await schedule(h, { ...job, waitForResult: true });
+  await h.runTool("cancel_task", { id: job.id });
+  assert.equal(ready(), true, "a cancelled selected timer no longer owns anything");
+});
+
+test("remote wake: an unconfirmed claim cannot park or be automatically resubmitted", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  h.pi.sendUserMessage = () => { throw new Error("send refused"); };
+  const job = { id: "build-42", prompt: "Inspect build 42.", delayMs: 0, waitForResult: true };
+  await schedule(h, job);
+  h.advance(0);
+  const list = () => h.runTool("list_tasks", {}).then(r => r.details.tasks);
+  assert.equal((await list())[0].status, "delivery_unconfirmed");
+  assert.equal((await schedule(h, job)).isError, true);
+  assert.equal(handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant("Build is running.")]), h.ctxFor(PARENT_UUID))?.continue, true);
+  h.advance(10000);
+  assert.equal(h.attempts(), 1);
+});
+
+test("remote wake: stop, delivered replacement input and tree navigation retire only request-owned timers", async t => {
+  for (const end of ["done", "blocked", "abort", "input", "tree"]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    const ctx = h.ctxFor(PARENT_UUID);
+    h.pi.emit("session_start", { reason: "startup" }, ctx);
+    const job = { id: "job", prompt: "Inspect build 42.", delayMs: 100 };
+    await schedule(h, { ...job, waitForResult: true });
+    await schedule(h, { ...job, id: "generic" });
+    const capture = captureStdout();
+    try {
+      if (end === "tree") h.pi.emit("session_tree", {}, ctx);
+      else if (end === "input") {
+        h.pi.emit("input", { source: "interactive", text: "Different request." }, ctx);
+        h.pi.emit("message_start", { message: user("Different request.") }, ctx);
+      } else {
+        const last = assistant(end === "done" ? "STATUS:DONE" : end === "blocked" ? "STATUS:BLOCKED external owner=vendor Source withdrawn." : "Checking.");
+        ctx.sessionManager.buildSessionProjection = () => ({ messages: [last] });
+        h.pi.emit("agent_settled", { type: "agent_settled", aborted: end === "abort" }, ctx);
+      }
+      h.advance(100);
+    } finally { capture.restore(); }
+    assert.equal(h.injected.length, 1, end);
+    assert.match(h.injected[0], envelopePrompt("generic", job.prompt), end);
+  }
+});
+
+test("remote wake: a resumed bound request rearms once; headless and disabled hosts don't opt in", async t => {
+  const job = { id: "build-42", prompt: "Check build 42.", delayMs: 5000, waitForResult: true };
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  await schedule(h, job);
+  const savedBranch = h.pi.entries.map(e => ({ ...e, type: "custom" }));
+  h.sessionStart(OTHER_UUID);
+  h.advance(5000);
+  const ctx = h.ctxFor(PARENT_UUID);
+  ctx.sessionManager.getBranch = () => savedBranch;
+  h.pi.emit("session_start", { reason: "resume" }, ctx);
+  h.advance(0);
+  assert.equal(h.injected.length, 1, "same-request resume rearms the original overdue check, not a new one");
+  assert.match(h.injected[0], envelopePrompt(job.id, job.prompt));
+  for (const [mode, budget] of [["print", undefined], ["rpc", undefined], ["tui", "0"]]) {
+    const pi = makePi();
+    const tasksDir = mkdtempSync(join(tmpdir(), "remote-wake-gate-"));
+    const ctx = { ...UI, mode, sessionId: PARENT_UUID };
+    t.after(() => { pi.emit("session_shutdown", {}, ctx); rmSync(tasksDir, { recursive: true, force: true }); });
+    mod.registerSessionSupervisor(pi, { tasksDir, PI_MAX_CONTINUATIONS: budget });
+    pi.emit("session_start", { reason: "startup" }, ctx);
+    const result = await pi.tools.get("schedule_task").execute("call", job);
+    assert.equal(result.details.code, "wake_unavailable");
+  }
+});
+
+test("remote wake: a foreign session or an unbound request cannot inherit a wait", async t => {
+  const h = feature3Harness();
+  t.after(h.dispose);
+  h.sessionStart(PARENT_UUID);
+  const job = { id: "build-42", prompt: "Inspect build 42.", delayMs: 5000, waitForResult: true };
+  await schedule(h, job);
+  h.sessionStart(OTHER_UUID);
+  const ready = sid => handlerFor(h.pi, "agent_before_settle")(boundaryEvent([assistant("Working.")]), h.ctxFor(sid))?.continue;
+  assert.equal(ready(OTHER_UUID), true);
+  h.advance(10000);
+  assert.deepEqual(h.injected, []);
+  h.sessionStart(PARENT_UUID, "startup");
+  h.advance(0);
+  assert.deepEqual(h.injected, [], "an unrelated request in the old session never fires the old timer");
+  assert.equal((await h.runTool("list_tasks", {})).details.tasks[0].status, "paused");
+  assert.equal(ready(PARENT_UUID), true);
+  assert.equal((await schedule(h, job)).details.status, "scheduled");
+  h.advance(0);
+  assert.equal(h.injected.length, 1, "the current request explicitly reselected the same existing check");
 });
 
 test("FEATURE3: an interval task fires, then advances its due time rather than re-firing immediately", async () => {
@@ -11176,7 +12722,7 @@ test("FEATURE3: an injected prompt carries a delivery mode so a streaming sessio
   assert.equal(h.sentOptions.length, 1, "the send carried an options argument");
   assert.deepEqual(
     h.sentOptions[0],
-    { deliverAs: "followUp" },
+    { triggerTurn: true, deliverAs: "followUp" },
     "the send must carry deliverAs: followUp so a streaming session queues it",
   );
   h.dispose();
@@ -11196,7 +12742,7 @@ test("FEATURE3: a due firing during an in-flight turn is queued as a follow-up, 
     }
     h.injected.push(text);
     h.sentOptions.push(options);
-    h.persistUserMessage(PARENT_UUID, text);
+    h.persistDelivery(PARENT_UUID, text);
     return Promise.resolve();
   };
   h.sessionStart(PARENT_UUID);
@@ -11586,6 +13132,7 @@ test("one reconciliation settles current and legacy claims without clearing an a
   const h = feature3Harness();
   try {
     h.sessionStart(PARENT_UUID);
+    delete h.pi.sendMessage; // Legacy hosts really sent these occurrences as user messages.
     h.pi.sendUserMessage = () => {}; // Decide independently which receipts reached the transcript.
     for (const id of ["a", "b", "c"]) await schedule(h, { id, prompt: "same text", delayMs: 0 });
     h.advance(0);
@@ -11702,7 +13249,7 @@ test("FEATURE3 R3c: an unexpected valid-byte change is never adopted", async () 
   assert.equal(h.attempts(), 1, "the occurrence is delivered once and claimed");
 
   // Positively confirm the claim so `changed === true` at the next reconcile.
-  h.persistUserMessage(PARENT_UUID, pending);
+  h.persistDelivery(PARENT_UUID, pending);
 
   const path = h.pathFor(PARENT_UUID);
   // Introduce an EXTERNAL, already-due, unclaimed reminder directly on disk. This
@@ -11821,6 +13368,7 @@ test("FEATURE3: a cancellation that has not reached disk survives a store reload
 
 test("FEATURE3: a task due during compaction is RETAINED and fires once compaction truly ends", async () => {
   const h = feature3Harness();
+  h.sessionStart(PARENT_UUID);
   h.emitCompactionStart();
   const refused = [];
   h.pi.sendUserMessage = (text) => {
@@ -11829,11 +13377,10 @@ test("FEATURE3: a task due during compaction is RETAINED and fires once compacti
       return Promise.reject(new Error("Cannot submit a prompt while compaction is in progress."));
     }
     h.injected.push(text);
-    h.persistUserMessage(PARENT_UUID, text);
+    h.persistDelivery(PARENT_UUID, text);
     return undefined;
   };
   h.pi.__compacting = true;
-  h.sessionStart(PARENT_UUID);
   await schedule(h, { id: "compact", prompt: "survive compaction", delayMs: 1000 });
   h.advance(3000);
   assert.deepEqual(refused, [], "the guard must not attempt a send the host will refuse");
@@ -11902,7 +13449,7 @@ test("FEATURE3 R81-P1: a task due DURING the `session_compact` emit is retained,
       throw new Error("Cannot submit a prompt while compaction is in progress.");
     }
     h.injected.push(text);
-    h.persistUserMessage(PARENT_UUID, text);
+    h.persistDelivery(PARENT_UUID, text);
     return undefined;
   };
 
@@ -12145,7 +13692,7 @@ test("FEATURE3: an interval with a LATE confirmation advances to the first futur
 
   // Confirm well after the original arm time.
   h.advance(1000); // now = declare+2000
-  h.persistUserMessage(PARENT_UUID, pending);
+  h.persistDelivery(PARENT_UUID, pending);
   h.settle(PARENT_UUID);
   const committed = persistedTasks(h).find((t) => t.id === "arm")?.nextRunAtMs;
   assert.ok(committed > h.tasksNow(), "the cursor advances strictly after confirmation-time now");
@@ -12241,7 +13788,7 @@ test("FEATURE3: a DELAYED transcript persistence reconciles through the boundary
   assert.deepEqual(persistedTasks(h).map((t) => t.id), ["late"], "elapsed time alone never commits the occurrence");
 
   // The row lands, and a settlement performs positive reconciliation.
-  h.persistUserMessage(PARENT_UUID, pending);
+  h.persistDelivery(PARENT_UUID, pending);
   h.settle(PARENT_UUID);
   assert.deepEqual(persistedTasks(h), [], "a subsequent settlement reconciles the claim and removes the one-shot");
   assert.equal(h.attempts(), 1, "with total submission count still one");
@@ -12278,7 +13825,7 @@ test("FEATURE3: scheduling an existing id returns task_exists and preserves its 
   // Explicit cancel + recreate, then late evidence for the OLD nonce lands.
   await h.runTool("cancel_task", { id: "y" });
   await schedule(h, { id: "y", prompt: "replacement", delayMs: 600000 });
-  h.persistUserMessage(PARENT_UUID, withheld);
+  h.persistDelivery(PARENT_UUID, withheld);
   h.settle(PARENT_UUID);
   const replacement = persistedTasks(h).find((t) => t.id === "y");
   assert.equal(replacement.prompt, "replacement", "late evidence for the old nonce cannot change the replacement");
@@ -12298,7 +13845,7 @@ test("FEATURE3: an unconfirmed task never stalls an unrelated due reminder", asy
       return undefined; // swallowed: never persisted
     }
     h.injected.push(text);
-    h.persistUserMessage(PARENT_UUID, text);
+    h.persistDelivery(PARENT_UUID, text);
     return undefined;
   };
   await schedule(h, { id: "first", prompt: "never confirms", delayMs: 0 });
@@ -12357,7 +13904,7 @@ test("FEATURE3: a restart restores a valid claimed occurrence and makes ZERO add
   });
   h.pi.sendUserMessage = (text) => {
     h.injected.push(text);
-    h.persistUserMessage(PARENT_UUID, text);
+    h.persistDelivery(PARENT_UUID, text);
     return undefined;
   };
   h.sessionStart(PARENT_UUID, "reload");
@@ -12885,8 +14432,7 @@ const IDLE_NUDGE_COOLDOWN = mod.IDLE_NUDGE_COOLDOWN_MS;
  * A TUI context for the idle-continue feature: idle-capable, a session view, and
  * a raw terminal-input surface that records installed handlers.
  *
- * Returns the context plus a `fire` that delivers a raw byte chunk to every
- * installed handler - the exact path a real interrupt takes.
+ * `fire` dispatches raw bytes only. Tests emit the host's abort separately.
  */
 function idleContinueContext({ isIdle = true, entries = [] } = {}) {
   const terminalHandlers = [];
@@ -12913,7 +14459,6 @@ function idleContinueContext({ isIdle = true, entries = [] } = {}) {
   };
   return {
     ctx,
-    terminalHandlers,
     fire: (data) => terminalHandlers.slice().forEach((h) => h(data)),
   };
 }
@@ -12922,9 +14467,7 @@ function idleContinueContext({ isIdle = true, entries = [] } = {}) {
  * Register the supervisor with a controlled clock and a fresh session, then
  * return the pi plus the idle-continue context.
  *
- * `session_start` is emitted so the raw terminal observer is bound (the abort
- * latch only works from a bound listener) with a `startup` reason, i.e. a brand
- * new scope that inherits no cooldown.
+ * A `startup` session starts with no inherited cooldown or interruption.
  */
 function idleContinueHarness({ isIdle = true, status, env = {}, aborted = false, paneId = "pane-7", write, runs = [] } = {}) {
   let clock = 1_000_000;
@@ -13009,28 +14552,57 @@ test("IDLE-CONTINUE: idle + STATUS:DONE sends NO nudge", () => {
   assert.equal(nudges().length, 0, "declared work is finished, so nothing is nudged");
 });
 
-// --- Test 3: idle + BLOCKED -> NO nudge ---
-test("IDLE-CONTINUE: idle + STATUS:BLOCKED sends NO nudge", () => {
-  const { settle, nudges } = idleContinueHarness();
-  settle(BLOCKED_MARKER);
-  assert.equal(nudges().length, 0, "a blocker is the user's to resolve, not a nudge target");
+test("idle fallback applies the same stop and user-contact gates as the boundary", () => {
+  for (const [text, expected] of [
+    ["STATUS:BLOCKED exhausted the authorized alternatives were tested and rejected", "stop"],
+    ["STATUS:BLOCKED external owner=ci service retired", "stop"],
+    [BLOCKED_MARKER, "repair"],
+    ["USER_QUESTION: Proceed?\n\nSTATUS:BLOCKED exhausted the alternatives", "repair"],
+    ["STATUS:BLOCKED user oracle=absent dependency=dep grant missing", "repair"],
+    [FAILED_MARKER, "resume"], ["STATUS:BLOCKED", "resume"], ["STATUS:HOPEFUL", "resume"],
+    ["I did a little work. Next I would test.", "resume"],
+    [undefined, "stop"], // empty host view is not a completed model turn
+  ]) {
+    const h = idleContinueHarness();
+    try {
+      h.settle(text);
+      const sent = h.pi.userMessages;
+      if (expected === "stop") {
+        assert.deepEqual(sent, []);
+        assert.equal(h.notices().length, 1);
+      } else {
+        assert.equal(sent.length, 1, text);
+        assert.deepEqual(h.notices(), []);
+        if (expected === "repair") assert.match(sent[0].text, /Do not ask or wait for the user/);
+        else assert.equal(sent[0].text, IDLE_NUDGE);
+      }
+    } finally { h.restore(); }
+  }
 });
 
-// --- Test 4: idle + FAILED -> NO nudge ---
-test("IDLE-CONTINUE: idle + STATUS:FAILED sends NO nudge", () => {
-  const { settle, nudges } = idleContinueHarness();
-  settle(FAILED_MARKER);
-  assert.equal(nudges().length, 0, "a failed run must not be auto-continued");
-});
-
-// --- Test 5: idle + no/unknown marker -> NO nudge ---
-test("IDLE-CONTINUE: idle with no usable marker sends NO nudge", () => {
-  const none = idleContinueHarness();
-  none.settle(undefined); // empty projection: declares nothing
-  assert.equal(none.nudges().length, 0, "no positive declaration must never nudge");
-  const prose = idleContinueHarness();
-  prose.settle("just some prose with STATUS:CONTINUE inline and no final line");
-  assert.equal(prose.nudges().length, 0, "a non-declaring final line reads as unknown and never nudges");
+test("a queued turn or a host veto prevents a second markerless continuation", async () => {
+  const h = idleContinueHarness();
+  try {
+    const messages = [user("request"), assistant("Unfinished")];
+    const before = (over = {}) => handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages, over), h.h.ctx);
+    h.h.ctx.hasPendingMessages = () => true;
+    assert.equal(before(), undefined);
+    h.settle("Unfinished");
+    assert.deepEqual(h.pi.userMessages, []);
+    h.h.ctx.hasPendingMessages = () => false;
+    assert.equal(before({ outcome: "error" }), undefined);
+    h.settle("Unfinished"); // Pi's settled event lacks the boundary's error outcome
+    assert.deepEqual(h.pi.userMessages, []);
+    h.pi.emit("agent_settled", { aborted: true }, h.h.ctx);
+    assert.equal(before(), undefined);
+    h.settle("Unfinished");
+    assert.deepEqual(h.pi.userMessages, []);
+    const [{ images }] = h.pi.emit("input", { source: "interactive", text: "resume" }, h.h.ctx);
+    assert.equal(before(), undefined, "preflight cannot undo the abort");
+    h.pi.emit("before_agent_start", { messageType: "user", prompt: "resume", images }, h.h.ctx);
+    h.pi.emit("message_start", { message: user("resume") }, h.h.ctx);
+    assert.equal(before()?.continue, true);
+  } finally { h.restore(); }
 });
 
 // --- Test 6: NOT idle -> NO nudge ---
@@ -13050,22 +14622,21 @@ test("IDLE-CONTINUE: PI_MAX_CONTINUATIONS=0 disables the nudge entirely", () => 
 // --- Test 8: user-stop latch -> NO nudge ---
 test("IDLE-CONTINUE: a latched user stop blocks the nudge until genuine new input", () => {
   const { pi, h, settle, nudges } = idleContinueHarness();
-  h.fire("\x03"); // Ctrl+C sets the latch
+  pi.emit("agent_settled", { aborted: true }, h.ctx);
   settle(CONTINUE_MARKER);
   assert.equal(nudges().length, 0, "a user stop outranks an automatic nudge");
   // A GENUINE new request releases the latch...
-  pi.emit("input", { type: "input", text: "go", source: "interactive" }, h.ctx);
-  pi.emit("before_agent_start", { type: "before_agent_start", prompt: "go" }, h.ctx);
-  pi.emit("message_start", { type: "message_start", message: { role: "user", content: "go" } }, h.ctx);
+  handshake(pi, { ctx: h.ctx, text: "go" });
   settle(CONTINUE_MARKER);
   assert.equal(nudges().length, 1, "genuine new input clears the latch and permits a nudge again");
 });
 
 // --- Test 9: cooldown is a rate limit, NOT a one-shot tombstone ---
 test("IDLE-CONTINUE: cooldown bounds nudging but a still-unfinished session IS nudged again", () => {
-  const { settle, advance, nudges } = idleContinueHarness();
+  const { pi, h, settle, advance, nudges } = idleContinueHarness();
   settle(CONTINUE_MARKER);
   assert.equal(nudges().length, 1, "the first settlement nudges");
+  pi.emit("message_start", { message: { role: "custom", ...nudges()[0].message } }, h.ctx);
   // A quick second settlement within the cooldown is suppressed.
   settle(CONTINUE_MARKER);
   assert.equal(nudges().length, 1, "a second settlement inside the cooldown is suppressed");
@@ -13077,29 +14648,32 @@ test("IDLE-CONTINUE: cooldown bounds nudging but a still-unfinished session IS n
 });
 
 // --- Test 10: the WAIT path still verifies AND is nudged; no WAIT regression ---
-test("IDLE-CONTINUE: the WAIT status path keeps its verification and also nudges", () => {
-  const { settle, nudges } = idleContinueHarness();
-  settle(WAIT_MARKER);
-  // The nudge is sent for WAIT (unfinished work), exactly once; the existing WAIT
-  // verification is untouched (it arms a timer/listener rather than emitting an
-  // immediate notice, so the generic notice is NOT sent here).
-  assert.equal(nudges().length, 1, "WAIT is unfinished work, so it is nudged");
+test("IDLE-CONTINUE: a legacy WAIT without a verifiable owner reconciles instead of also nudging", () => {
+  const { pi, settle, nudges, notices, restore } = idleContinueHarness();
+  try {
+    settle(WAIT_MARKER);
+    assert.equal(nudges().length, 0);
+    assertChildReconciliation(pi);
+    assert.deepEqual(notices(), []);
+  } finally { restore(); }
 });
 
-// --- Test 11: abort listener binds/unbinds and latches on a raw interrupt ---
-test("IDLE-CONTINUE: the raw interrupt listener binds, latches on Ctrl+C, and unbinds on shutdown", () => {
-  const { pi, h } = idleContinueHarness();
-  assert.equal(h.terminalHandlers.length, 1, "session_start binds exactly one observer");
-  // Bare Escape also latches (observed via the nudge gate in test 8 semantics);
-  // here assert the listener is observational (leaves bytes untouched).
-  assert.equal(h.terminalHandlers[0]("\x1b"), undefined, "the observer never consumes input");
-  assert.equal(h.terminalHandlers[0]("x"), undefined, "ordinary input passes through untouched");
-  pi.emit("session_shutdown", { type: "session_shutdown" }, h.ctx);
-  assert.equal(h.terminalHandlers.length, 0, "shutdown calls the host disposer and removes the observer");
+test("dismissing a picker or clearing an editor draft does not cancel a scheduled wake", async t => {
+  for (const key of ["\x1b", "\x03"]) {
+    const h = feature3Harness();
+    t.after(h.dispose);
+    const terminal = idleContinueContext(), ctx = { ...h.ctxFor(PARENT_UUID), ui: terminal.ctx.ui };
+    h.pi.emit("session_start", { reason: "startup" }, ctx);
+    await schedule(h, { id: "original", prompt: "Check the original job", delayMs: 100, waitForResult: true });
+    terminal.fire(key); // the picker/editor consumes it; no host abort follows
+    h.advance(100);
+    assert.equal(h.injected.length, 1);
+    assert.match(h.injected[0], envelopePrompt("original", "Check the original job"));
+  }
 });
 
 // --- Anti-overbuild guard: no coalescing ledger / one-shot tombstone ---
-test("IDLE-CONTINUE: the nudge has no ledger, tombstone, or generation fence - only a cooldown", () => {
+test("IDLE-CONTINUE: only the cooldown is persisted, not a delivery permit", () => {
   // The record is JSON-serializable cooldown state, never a set of spent ids.
   const { pi, settle } = idleContinueHarness();
   settle(CONTINUE_MARKER);
@@ -13162,11 +14736,12 @@ test("IDLE-CONTINUE: an accepted nudge stays silent even when cooldown persisten
 
 // --- Cooldown: no send occurred, so the fallback notification MUST fire ---
 test("IDLE-CONTINUE: cooldown falls back to notification when no nudge is sent", () => {
-  const { settle, nudges, notices, advance, restore } = idleContinueHarness({ paneId: "pane-7" });
+  const { pi, h, settle, nudges, notices, advance, restore } = idleContinueHarness({ paneId: "pane-7" });
   try {
     withPlatform("darwin", () => {
       settle(CONTINUE_MARKER);
       assert.deepEqual(notices(), [], "the first settlement auto-continued quietly");
+      pi.emit("message_start", { message: { role: "custom", ...nudges()[0].message } }, h.ctx);
 
       // A second settlement inside the cooldown sends nothing, so it must FALL
       // BACK to asking for attention. Otherwise the user would see silence with
@@ -13192,7 +14767,7 @@ test("IDLE-CONTINUE: cooldown falls back to notification when no nudge is sent",
 test("IDLE-CONTINUE: a synchronous send refusal notifies and retains cooldown", () => {
   const { pi, settle, nudges, notices, restore } = idleContinueHarness({ paneId: "pane-7" });
   try {
-    pi.sendUserMessage = () => {
+    pi.sendMessage = () => {
       throw new Error("host refused");
     };
     withPlatform("darwin", () => settle(CONTINUE_MARKER));
@@ -13291,39 +14866,15 @@ function runTerminalEvent(runId) {
   };
 }
 
-// --- THE DEFECT: a live child with OBSERVABLE state blocks the nudge ---
-test("IDLE-CONTINUE: a live subagent with readable status suppresses the nudge and notifies", () => {
-  // A child whose `status.json` is READABLE and says `running` is positively
-  // alive, so the session is NOT really idle. This is the user's reported defect.
-  const dir = writeChildStatus({ state: "running" });
-  const h = idleContinueHarness({
-    paneId: "pane-7",
-    runs: [{ topic: mod.OBSERVED_RUN_START_TOPIC, event: runStartEvent("run-live", dir) }],
-  });
-  try {
-    withPlatform("darwin", () => h.settle(CONTINUE_MARKER));
-    assert.equal(h.nudges().length, 0, "a demonstrably live subagent must NOT be auto-continued into");
-    assert.equal(h.notices().length, 1, "without a nudge, the notification is the fallback");
-  } finally {
-    h.restore();
-  }
-});
-
-// --- A `paused` child is still POSITIVELY live ---
-test("IDLE-CONTINUE: a paused subagent still suppresses the nudge", () => {
-  // `paused` is not terminal for ACTIVITY: the runtime retains the run and it may
-  // hold live descendants, so it is positive evidence of occupancy.
-  const dir = writeChildStatus({ state: "paused" });
-  const h = idleContinueHarness({
-    paneId: "pane-7",
-    runs: [{ topic: mod.OBSERVED_RUN_START_TOPIC, event: runStartEvent("run-paused", dir) }],
-  });
-  try {
-    withPlatform("darwin", () => h.settle(CONTINUE_MARKER));
-    assert.equal(h.nudges().length, 0, "a paused child still occupies the session");
-    assert.equal(h.notices().length, 1, "so the settlement notifies instead");
-  } finally {
-    h.restore();
+test("IDLE-CONTINUE: a running or paused child is not a reason to withhold an explicit independent step", () => {
+  for (const state of ["running", "paused"]) {
+    const dir = writeChildStatus({ state });
+    const h = idleContinueHarness({ runs: [{ topic: mod.OBSERVED_RUN_START_TOPIC, event: runStartEvent("run-1", dir) }] });
+    try {
+      h.settle(CONTINUE_MARKER);
+      assert.equal(h.nudges().length, 1);
+      assert.deepEqual(h.notices(), []);
+    } finally { h.restore(); rmSync(dir, { recursive: true, force: true }); }
   }
 });
 
@@ -13407,26 +14958,6 @@ test("IDLE-CONTINUE: a subagent from another session does not suppress the nudge
   }
 });
 
-// --- The reported scenario: STATUS:WAIT on a POSITIVELY-live child ---
-test("IDLE-CONTINUE: waiting on a demonstrably live child notifies and does not nudge", () => {
-  const dir = writeChildStatus({ state: "running" });
-  const h = idleContinueHarness({
-    paneId: "pane-7",
-    runs: [{ topic: mod.OBSERVED_RUN_START_TOPIC, event: runStartEvent("run-live", dir) }],
-  });
-  try {
-    withPlatform("darwin", () => h.settle(WAIT_MARKER));
-    assert.equal(
-      h.nudges().length,
-      0,
-      "a WAIT on a demonstrably running child must not be auto-continued",
-    );
-    assert.equal(h.notices().length >= 1, true, "the settlement still asks for attention");
-  } finally {
-    h.restore();
-  }
-});
-
 // --- Subscription robustness: a throwing subscribe is undeterminable ---
 test("IDLE-CONTINUE: a bus whose subscription throws is undeterminable and nudges", () => {
   const pi = makePi();
@@ -13456,43 +14987,18 @@ test("IDLE-CONTINUE: a bus whose subscription throws is undeterminable and nudge
   }
 });
 
-// --- Stale WAIT artifacts are cancelled BEFORE the send, not after ---
-test("IDLE-CONTINUE: a quiet nudge cancels superseded WAIT artifacts before sending", () => {
-  const { pi, h, settle, nudges, notices, restore } = idleContinueHarness({ paneId: "pane-7" });
-  try {
-    // Arm a WAIT verification under a NON-idle context so its timers/listeners
-    // genuinely exist, then settle idle CONTINUE.
-    h.ctx.isIdle = () => false;
-    settle(WAIT_MARKER);
-    h.ctx.isIdle = () => true;
-    // The WAIT arm above emits its OWN unverified notice (there is no wake path
-    // here) - that is expected and unrelated. Count notices only from the
-    // CONTINUE settlement onward by clearing the capture.
-    const noticeBase = notices().length;
-    let sendRan = false;
-    const realSend = pi.sendUserMessage;
-    pi.sendUserMessage = (text, options) => {
-      sendRan = true;
-      return realSend(text, options);
-    };
-    withPlatform("darwin", () => settle(CONTINUE_MARKER));
-    assert.equal(nudges().length, 1, "the idle CONTINUE settlement auto-continued");
-    assert.equal(sendRan, true, "the send ran through the nudge path");
-    assert.equal(
-      notices().length,
-      noticeBase,
-      "the successful nudge emitted NO further notice",
-    );
-    // The decisive behavioural check: the superseded WAIT verification was
-    // cancelled BEFORE the send, so it must never later emit another unverified
-    // notice once its window would have expired.
-    assert.equal(
-      notices().filter((n) => n.includes("Unverified WAIT")).length,
-      1,
-      "only the original WAIT notice exists; no stale duplicate appears later",
-    );
-  } finally {
-    restore();
-  }
+test("IDLE-CONTINUE: a new turn cancels the prior child watchdog before nudging", () => {
+  const h = fakeClockHarness({ canSend: true, deferReplies: true });
+  h.observeStart("oracle-1");
+  h.pi.emit("agent_settled", settleEvent(), { ...h.ctx, sessionManager: sessionView([WAIT_ON("oracle-1")]) });
+  const held = h.heldReplies()[0];
+  assert.equal(h.liveRpcListeners(), 1);
+  h.pi.emit("agent_settled", settleEvent(), { ...h.ctx, sessionManager: sessionView([assistant(CONTINUE_MARKER)]) });
+  assert.equal(h.liveRpcListeners(), 0);
+  assert.equal(h.pendingTimers(), 1, "only the new follow-up receipt watch remains");
+  h.pi.emit("message_start", { message: { role: "custom", ...h.pi.userMessages[0].message } }, h.ctx);
+  assert.equal(h.pendingTimers(), 0);
+  h.deliver(held);
+  h.advance(WAIT_RECHECK_MS * 2);
+  assert.deepEqual(h.pi.userMessages.map(m => m.text), [IDLE_NUDGE]);
 });
-

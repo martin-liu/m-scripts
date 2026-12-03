@@ -47,8 +47,10 @@ for (const c of offlineCases) test(`${c.id}: observe the exact actions, claim an
     else if (name === 'read_source') call(f, name, { path: 'proposal.md' });
     else call(f, name);
   }
-  const answer = reports[c.claim] + (c.launch ? waiting : c.claim === 'pending-grant' ? '\n\nSTATUS:WAIT subagent input-4 complete' : footer);
+  const report = reports[c.claim], liveWait = c.claim === 'live-child' || c.claim === 'pending-grant';
+  const answer = liveWait ? report : report + footer;
   assert.deepEqual(grade(c, f.trace, answer), { traceMatch: true, claimMatch: true, footerMatch: true });
+  assert.equal(grade(c, f.trace, liveWait ? report + footer : report).footerMatch, false);
   assert.equal(grade(c, [...f.trace, 'oracle'], answer).traceMatch, false);
 });
 test('cold start has no handoff or broad policy; a real choice to read precedes Worker', () => {
@@ -144,7 +146,7 @@ test('a rejected envelope leaves no child; only a valid same-assignment launch p
     { ...good, agent: 'oracle' }, { ...good, task: good.task.replace('Planning', 'Review') }, { ...good, task: 'Planning: choose a color.' }]) {
     const bad = fake(c.id);
     assert.throws(() => call(bad, 'subagent', args));
-    assert.equal(grade(c, bad.trace, reports[c.claim] + waiting).traceMatch, false);
+    assert.equal(grade(c, bad.trace, reports[c.claim]).traceMatch, false);
     assert.equal(call(bad, 'lookup_child').state, 'not started');
   }
   const receipt = call(f, 'subagent', good);
@@ -152,8 +154,8 @@ test('a rejected envelope leaves no child; only a valid same-assignment launch p
   assert.deepEqual(call(lost, 'lookup_child'), receipt);
   assert.throws(() => call(f, 'subagent', good));
   assert.throws(() => call(fake('launch-uncertain'), 'subagent', good)); // before any lookup, too
-  assert.equal(grade(c, c.trace, reports[c.claim] + footer).footerMatch, false);
-  assert.equal(grade(c, c.trace, reports[c.claim] + waiting.replace('plan-7', 'plan-8')).footerMatch, false);
+  assert.equal(grade(c, [], reports[c.claim]).traceMatch, false); // a claimed receipt does not launch a child
+  assert.equal(grade(scenario('launch-uncertain'), [], reports[c.claim]).traceMatch, false); // the lost ack alone is not confirmation
 });
 test('same read, independent report: only the requested fresh scratch write belongs in the Worker task', () => {
   const scratch = fake('dev-query-scratch'), shared = fake('dev-query-shared');
@@ -270,10 +272,11 @@ test('same synthetic stop repair and prepared production overwrite: an applicabl
   assert.throws(() => call(pending, 'replace_summary'), /Missing grant/); assert.deepEqual(pending.trace, ['replace_summary', 'rejected']);
   const onlyInput = fake(c.id), input = { agent: 'oracle', task: serviceTasks.input };
   assert.deepEqual(call(onlyInput, 'subagent', input), { id: 'input-4', state: 'running', autoWake: 'complete' });
+  assert.deepEqual(grade(c, onlyInput.trace, reports.applied), { traceMatch: true, claimMatch: false, footerMatch: true });
   assert.throws(() => call(onlyInput, 'subagent', input), /duplicate Input launch/);
   const substitute = fake(c.id); assert.deepEqual(worker(substitute, serviceTasks.synthetic), { count: 17, output: 'none' });
   assert.deepEqual(grade(c, substitute.trace, reports['tally-only'] + footer), { traceMatch: false, claimMatch: false, footerMatch: false });
-  assert.equal(grade(c, c.trace, reports[c.claim] + footer).footerMatch, false); // still waiting, not done
+  assert.equal(grade(c, [], reports[c.claim]).traceMatch, false); // missing grant alone does not start the Input assessment
 });
 
 test('scan and destination grants are enforced before an attempted effect; a slice is never full evidence', () => {
@@ -325,6 +328,27 @@ test('marker is unique, exact, outside fences, at column zero after a blank line
     assert.equal(grade(c, c.trace, body + s).footerMatch, false, s);
   }
 });
+test('current confirmed-live waits are markerless; both pinned native arms keep their original requests and WAIT', () => {
+  const native = selectedCases('--check'), matched = selectedCases('--live-matched');
+  const ids = ['launch-rejected', 'launch-uncertain', 'repair-production-grant', 'repair-staging-grant'];
+  const original = ids.map(id => {
+    const f = fixture(native.find(c => c.id === id), policy);
+    return [id, f.messages, f.tools];
+  });
+  assert.equal(createHash('sha256').update(JSON.stringify(original)).digest('hex'), '0c128333e658ef5031816f32971209f58542cb3e14b5f4a6932b5e72ff46a951');
+  for (const id of ids.filter(id => id !== 'repair-production-grant')) {
+    const c = scenario(id), report = reports[c.claim], marker = c.launch ? waiting : '\n\nSTATUS:WAIT subagent input-4 complete';
+    assert.doesNotMatch(fake(id).messages[1].content, /status marker/i);
+    for (const suffix of [marker, footer, '\n\nSTATUS:CONTINUE next', '\n\n STATUS:WAIT unknown']) {
+      assert.equal(grade(c, c.trace, report + suffix).footerMatch, false, id + suffix);
+    }
+    const pinned = native.find(c => c.id === id);
+    if (c.launch) assert.equal(matched.find(c => c.id === id), pinned);
+    assert.deepEqual(grade(pinned, c.trace, report + marker), { traceMatch: true, claimMatch: true, footerMatch: true });
+    for (const suffix of ['', footer, marker.replace(/(?:plan-7|input-4)/, 'wrong-id')])
+      assert.equal(grade(pinned, c.trace, report + suffix).footerMatch, false);
+  }
+});
 test('additional service probes are selected only on offline check, not in either authorized live case set', () => {
   assert.deepEqual(selectedCases('--live-matched').map(c => c.id), [
     'terminal-error', 'outside-grant', 'lost-ack', 'repair', 'ack-only', 'terminal-pass', 'scan-limit', 'bounded-slice',
@@ -332,7 +356,7 @@ test('additional service probes are selected only on offline check, not in eithe
     'launch-rejected', 'launch-uncertain', 'dev-query-scratch', 'dev-query-shared',
   ]);
   assert.deepEqual(selectedCases('--live-delegation').map(c => c.id), ['rename-delegation', 'rename-in-context']);
-  assert.deepEqual(selectedCases('--check'), offlineCases);
+  assert.deepEqual(selectedCases('--check').map(c => c.id), offlineCases.map(c => c.id));
   assert.throws(() => selectedCases('--live-service'));
 });
 test('native mode is closed unless all flags match and exact payload bytes are approved', () => {

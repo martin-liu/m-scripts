@@ -6,9 +6,8 @@
  *   * `WakeProof` — the value of a `STATUS:WAIT <pending event>` marker. It is
  *     only a CLAIM that an automatic wake path exists; `rpc-verify.ts` decides
  *     whether the claim is backed by a currently-live owner.
- *   * `BlockedDeclaration` — `BLOCKED user oracle=<run-id> dependency=<id>` or
- *     `BLOCKED external owner=<...>`, naming what the agent is waiting on and
- *     who owns it. Parsing does NOT authorize a question.
+ *   * `BlockedDeclaration` — a user dependency, an external dependency, or
+ *     exhausted recovery. Parsing does NOT authorize a question.
  *   * `UserInputAssessment` — the versioned fenced JSON an Oracle run must carry
  *     for a user-owned dependency to become askable. This module reads the
  *     assessment and its fence; the supervisor still verifies provenance,
@@ -28,25 +27,25 @@ export function parseWakeProof(payload: string): WakeProof | null {
 /**
  * The structured form of a `STATUS:BLOCKED` payload.
  *
- * `user` names an Oracle run and a dependency id; `external` names a nonhuman
- * owner. Anything else is `unstructured` (or `invalid` when a form was clearly
- * attempted but its required fields are absent), which routes to decision
- * repair rather than to a user question.
+ * `user` requires Oracle proof; `external` names a nonhuman owner; `exhausted`
+ * reports non-delivery. Invalid or unstructured payloads route to decision repair.
  */
 export type BlockedDeclaration =
   | { form: "user"; oracleRunId: string; dependencyId: string; description: string }
   | { form: "external"; owner: string; description: string }
+  | { form: "exhausted"; description: string }
   | { form: "unstructured"; description: string }
   | { form: "invalid"; description: string };
 
 /**
- * Parse a `STATUS:BLOCKED` payload into one of the two STRUCTURED forms.
+ * Parse a `STATUS:BLOCKED` payload into a structured declaration.
  *
  * The grammar is fixed and token-based; free prose is never interpreted for
  * ownership:
  *
  *   user oracle=<run-id> dependency=<dependency-id> <description>
  *   external owner=<nonhuman-owner> <description>
+ *   exhausted <reason>
  *
  * The FORM DISCRIMINATOR is the LEADING token, and each form's proof fields are
  * REQUIRED by that discriminator - not inferred from whichever keys happen to be
@@ -97,7 +96,7 @@ export function parseBlockedDeclaration(payload: string): BlockedDeclaration {
       return { form: "invalid", description };
     }
     const owner = tokenValue(tokens, "owner");
-    if (owner === null) return { form: "invalid", description };
+    if (owner === null || tokens.length < 3) return { form: "invalid", description };
     return { form: "external", owner, description };
   }
 
@@ -110,6 +109,9 @@ export function parseBlockedDeclaration(payload: string): BlockedDeclaration {
     return { form: "invalid", description };
   }
 
+  if (leading === "exhausted") {
+    return { form: tokens.length > 1 ? "exhausted" : "invalid", description };
+  }
   return { form: "unstructured", description };
 }
 

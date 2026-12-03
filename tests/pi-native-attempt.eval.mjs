@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { cases, delegationCases, fixture, grade, loadPolicy, queryTasks, renameTasks, serviceCases, serviceTasks } from './pi-attempt-cases.mjs';
+import { historicalCases as cases, historicalServiceCases as serviceCases, delegationCases, fixture, grade, loadPolicy, queryTasks, renameTasks, serviceTasks } from './pi-attempt-cases.mjs';
 
 const self = fileURLToPath(import.meta.url), repo = resolve(dirname(self), '..');
 export const endpoint = 'https://llmgateway.app.nand.ai/v1/responses'; // Independent of models.json and SDK.
