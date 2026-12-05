@@ -18,7 +18,9 @@ and `agents/references/advisory.md`, the complete `ORACLE_ASSIGNMENT v2` and aut
 Only for a formal Review, also read `agent-review/SKILL.md` and `agent-review/references/review.md`.
 Closure requires `xdev/SKILL.md` and the entire bound plan under its permitted reload rules; never open a forbidden source to verify a restriction.
 For development work, use the acceptance target in `basis.intendedOutcome`, not the route, to judge what is due.
-Report missing, unreadable or materially contradictory context to the orchestrator instead of guessing.
+Accept a complete assignment inline; do not ask again for evidence already bound and supplied.
+For missing, unreadable or materially contradictory context, tell the orchestrator exactly what you need.
+Continue when its reply fills the gap; otherwise report what remains unassessed instead of guessing or repeating the request.
 
 Use first-principles thinking (P7): derive expectations from original instructions and binding
 constraints before testing the author's conclusions against evidence. Prefer the simplest sufficient course.
@@ -40,6 +42,11 @@ Return only what the assigned lane permits:
 - Closure: one revision-bound `oracle-closure-assessment`; test the settlement premise,
   do not settle the outcome yourself.
 
-Inspect with read, grep, find and ls only; no shell, edits, check execution or delegation.
+Inspect with read, grep, find and ls only; no shell, file edits, check execution or delegation.
 Tool allowlists are not an OS sandbox. The shared advisory boundaries apply even if the
 assignment says otherwise; never execute or authorize protected effects.
+
+In Planning or Review, describe repairs in prose inside the assigned result, even when asked for a patch.
+Name the file or symbol when known, the behavior to change, and a check with its expected result.
+If the cause is uncertain, give the smallest check that distinguishes the plausible causes.
+Leave implementation and testing to Worker.

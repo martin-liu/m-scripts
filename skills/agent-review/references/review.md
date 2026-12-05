@@ -43,7 +43,8 @@ The parent must personally compare each criterion with the current candidate and
 evidence before filling in `ALREADY VERIFIED`. A Worker's summary is not verification: inspect the
 output and credit the actual execution owner. Don't repeat a valid run for a parent signature. If due
 evidence is missing, run the missing focused check yourself when permitted and feasible; otherwise
-record the gap. Delivery still requires every due check to pass; design feedback does not.
+record the gap. For STATIC/DESIGN, record a deferred check as `NOT CHECKED` with its due point.
+A later live result is outside the static criteria; it remains required for DELIVERY if the contract calls for it.
 
 Group small units that serve the same end-to-end outcome into one Review on the integrated candidate.
 Keep unrelated outcomes, incompatible access limits and separately required assessments apart; split
@@ -114,8 +115,7 @@ Do not approve future corrections or claim summaries were directly inspected.
 Return exactly one `oracle-review-result`, no verdict/approval line or scalar ballot.
 On every Review, recommend what to do next, why, and what observable result would show it worked.
 Use `nextActions` to group related fixes in execution order; make each step specific enough
-to assign and check without another consultation. A small candidate diff is useful when it
-explains the repair better than prose.
+to assign and check without another consultation.
 If the cause is uncertain, distinguish observations from hypotheses: recommend the cheapest
 check that separates plausible causes and say what to do for each result. If no authorized
 remedy remains, name the condition that would unblock the unit instead of assigning infeasible work.
@@ -175,9 +175,9 @@ not sufficient. Batch findings by shared cause and prioritize outcome/correctnes
 
 For a blocking defect, cite the triggering condition, expected and actual behavior, and the
 consequence for the assigned criterion or invariant. When a blocking defect survives a repair,
-show what the repair missed. If the permitted snapshot supports a small local fix, propose a
-copyable unified diff in `requiredAction.instruction`; otherwise give the smallest failing case.
-Use `acceptancePredicate` for the check and expected result, not a requirement to copy the diff.
+show what the repair missed and give the smallest case that still fails. In `requiredAction.instruction`,
+describe where and how the behavior should change. Put the check and expected result in
+`acceptancePredicate`; it must accept an equivalent repair.
 If required proof is absent, name the missing check or evidence, not an unobserved defect, and
 say how to obtain it. When a shared contract changes, trace it
 from its authoritative source to affected consumers within the permitted scope. One broken

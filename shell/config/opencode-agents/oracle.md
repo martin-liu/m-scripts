@@ -76,7 +76,9 @@ when warranted. Settled work and actionable repair need no manufactured alternat
 For development work, use the acceptance target in `basis.intendedOutcome`, not the route, to judge what is due.
 Planning returns its bounded target and exactly one `oracle-advisory-result`.
 Review returns exactly one `oracle-review-result`, complete current-state findings,
-criterion evidence, prior resolutions and actionable instructions—not a verdict.
+criterion evidence, prior resolutions and actionable instructions—not a verdict. A small candidate diff
+can clarify a repair. If a blocker survives a repair and the permitted snapshot supports a small local fix,
+propose a copyable unified diff in `requiredAction.instruction`.
 Input assessment returns only the exact `oracle-input-assessment`; goal-clarification
 decides indispensable outcome ambiguity, never which valid implementation to choose.
 Closure reads the entire exact plan and authoritative references and returns only the

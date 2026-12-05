@@ -400,22 +400,43 @@ test("clear delivery needs no invented finding or follow-up repair", () => {
   assert.match(flat(files.review), /On clear DELIVERY[^.]*reconcil[^.]*not repair[^.]*leave `nextActions` empty if there is nothing to cite/i);
 });
 
-test("a recurring blocker yields a candidate diff or a failing case, not a prescribed implementation", () => {
+test("Pi Oracle uses a complete inline assignment but does not guess through a missing binding", () => {
+  const role = flat(files.po);
+  assert.match(role, /the complete `ORACLE_ASSIGNMENT v2` and authoritative sources/);
+  assert.match(role, /Accept a complete assignment inline; do not ask again for evidence already bound and supplied/);
+  assert.match(role, /missing, unreadable or materially contradictory context[^.]*tell the orchestrator exactly what you need/);
+  assert.match(role, /Continue when its reply fills the gap; otherwise report what remains unassessed instead of guessing or repeating the request/);
+});
+
+test("Pi Oracle answers patch requests with actionable prose, even when the cause is uncertain", () => {
+  const role = flat(files.po);
+  assert.match(role, /Planning or Review, describe repairs in prose inside the assigned result, even when asked for a patch/);
+  assert.match(role, /file or symbol when known, the behavior to change, and a check with its expected result/);
+  assert.match(role, /cause is uncertain[^.]*smallest check that distinguishes the plausible causes/);
+  assert.match(role, /Leave implementation and testing to Worker/);
+  // These invitations previously appeared in the role, parent recovery and shared Review contract.
+  for (const policy of [files.po, files.pp, files.coordination, files.advisory, files.review]) {
+    assert.doesNotMatch(flat(policy), /(?:give|ask for|propose) a (?:candidate |copyable )?(?:unified )?diff\b|a small candidate diff is useful/i);
+  }
+});
+
+test("a surviving blocker gets a failing case and a behavior check, not a prescribed implementation", () => {
   const result = flat(files.review.split("## Result\n")[1].split("\n## IDs, correction and effort")[0]);
-  assert.match(result, /blocking defect survives a repair, show what the repair missed/i);
-  assert.match(result, /If the permitted snapshot supports a small local fix, [^.]*copyable unified diff in `requiredAction\.instruction`[^.]*otherwise give the smallest failing case/);
-  assert.match(result, /`acceptancePredicate`[^.]*check and expected result[^.]*not a requirement to copy the diff/);
+  assert.match(result, /blocking defect survives a repair, show what the repair missed and give the smallest case that still fails/i);
+  assert.match(result, /`requiredAction\.instruction`[^.]*where and how the behavior should change/);
+  assert.match(result, /check and expected result in `acceptancePredicate`[^.]*equivalent repair/);
   assert.match(result, /missing check or evidence, not an unobserved defect[^.]*how to obtain it/);
+  assert.match(flat(files.oo), /blocker survives a repair[^.]*small local fix[^.]*copyable unified diff in `requiredAction\.instruction`/);
   assert.match(rule(files.review, "R7"), /reviewer's proposed patch is materially used[^.]*fresh reviewer who did not author the repair/);
 });
 
-test("Pi sends actionable Review pushback to Worker without a patch-only Review", () => {
+test("Pi sends authorized repairs to Worker without waiting for patch text or another Review", () => {
   const recovery = flat(files.coordination.split("## Pi parent: parallel work, long runs and recovery\n")[1].split("\n## Decisions and contact")[0]);
-  assert.match(recovery, /already-due whole-unit Review after a repair[^.]*candidate diff or failing case if the blocker persists/);
-  assert.match(recovery, /decisive check, dispatch the authorized correction batch to Worker now; don't request another Review for a diff/);
-  assert.match(recovery, /apply or adapt the candidate, make an equivalent repair, or rebut the finding with evidence from that check/);
-  assert.match(recovery, /If Oracle declines a diff and gives no usable check[^.]*test the original criterion or gather the missing evidence/);
-  assert.match(recovery, /refusal neither clears the finding nor exhausts recovery/);
+  assert.match(recovery, /already-due whole-unit Review[^.]*what the repair missed and which case still fails/);
+  assert.match(recovery, /If repair is authorized[^.]*send actionable findings to Worker as one correction batch now; don't ask Oracle for a patch/);
+  assert.match(recovery, /equivalent repair or rebut the finding with evidence/);
+  assert.match(recovery, /no usable check[^.]*test the original criterion or gather the missing evidence/);
+  assert.match(recovery, /neither clears the finding nor exhausts recovery/);
 });
 
 test("review binding, batch references and conditional action legality bite", () => {
@@ -447,7 +468,7 @@ const guards = {
     P8: /^Required deterministic behavior uses faithful input\/output, boundary, error and regression checks;.*never weaken authoritative expected results\./,
     P9: /^Durable evidence is repository path plus content hash, immutable artifact\/URL or inline material evidence; runtime IDs, notifications, temporary paths and task reports alone establish nothing\./,
     P10: /^For a Direct local check or iteration-only xdev feedback, report target, owner, inputs, command\/scenario, exit and observed result inline; no snapshot manifest\. Bind Reviewed validation, xdev acceptance, formal assessment, readiness and reused evidence to root\/base.*tracked\/staged\/untracked.*material modes.*deletions.*manifest-lines hash.*Rerun an unbound check on the candidate before counting it toward acceptance that requires a snapshot/,
-    P11: /^Exclude mutable plans.*Product mutation stales whole-snapshot assessment, not every check automatically; bookkeeping-only edits stale neither\. Reuse a check only when its complete relevant inputs, dependency\/configuration\/environment and freshness requirements are demonstrably unchanged; unknown applicability requires rerun\. Preserve its original execution snapshot and evidence, record applicability to the current snapshot, and rerun affected checks\..*final validation and assessment share one final snapshot/,
+    P11: /^Exclude mutable plans.*Product mutation stales whole-snapshot assessment, not every check automatically; bookkeeping-only edits stale neither\. Reuse a check only when its complete relevant inputs, dependency\/configuration\/environment and freshness requirements are demonstrably unchanged; unknown applicability requires rerun\. Preserve its original execution snapshot and evidence, record applicability to the current snapshot, and rerun affected checks\..*final validation and delivery assessment share one final snapshot/,
     P12: /^Disclose inspection\/execution owners.*never claim computations.*unless independent execution was arranged/,
     P13: /^Artifact identity, access, modality capability and evidence owner are distinct.*workers do not inherit attachments/,
     P14: /^Parent-recorded criterion-level media inspection can support Oracle assessment.*that lack alone is no blocker or extra-call reason.*Explicit independent media verification requires exact access and capability/,
@@ -690,7 +711,7 @@ test('xdev iteration feedback cannot stand in for assessment or reused evidence'
     assert.match(text, /no snapshot/i);
   }
   assert.match(rule(files.execution, 'P10'), /rerun an unbound check on the candidate before counting it toward acceptance/i);
-  assert.match(rule(files.xdev, 'X12'), /assessment and final validation share one final snapshot/i);
+  assert.match(rule(files.xdev, 'X12'), /delivery assessment and final validation share one final snapshot/i);
   assert.match(rule(files.xdev, 'X16'), /Apply R14 to every correction batch; R15 only for a recurring defect class or a second deficient whole-unit assessment/);
 });
 
@@ -805,10 +826,10 @@ test("validation cadence controls costly loops without waiving final evidence", 
       `${file}/${id} weakening must be detected`);
   }
   const piWorker = flat(files.pw);
-  assert.match(piWorker, /Run checks at assigned iteration\/milestone\/final cadence, by default once at completion/);
+  assert.match(piWorker, /Run assigned checks once at their iteration\/milestone\/final due point/);
   assert.match(piWorker, /never change scope, acceptance/);
   assert.match(piWorker, /Keep required evidence and expectations intact/);
-  const deferred = /Report deferred parent-owned checks with owner\/due point, never as passed or waived/;
+  const deferred = /Report deferred checks with owner\/due point, never as passed or waived/;
   assert.match(piWorker, deferred);
   assert.doesNotMatch(piWorker.replace("never as passed or waived", "as passed"), deferred);
 
@@ -819,6 +840,30 @@ test("validation cadence controls costly loops without waiving final evidence", 
     assert.ok(fixer.includes(phrase), `of: ${phrase}`);
   assert.match(rule(files.review, "R1"), /all required validation passing.*unchanged-input applicability/);
   assert.match(rule(files.review, "R1"), /nonblocking advice has a recorded disposition, not mandatory repair/);
+});
+
+test('code iteration does not spend a live run per Worker handback or wait for repeated sign-off', () => {
+  const parent = flat(files.pp.split('## Choose the next action')[1].split('## Route and dispatch')[0]);
+  assert.match(parent, /Worker cheap local checks.*costly live verification for the integrated candidate, not each handback/i);
+  assert.match(parent, /On Reviewed\/xdev, if code feedback could save a long run.*one Oracle STATIC\/DESIGN pass on the integrated code.*batch and locally check.*fixes before the run/i);
+  assert.match(parent, /run earlier when the user asks for a live operation or observation now, or only runtime evidence can settle the next decision/i);
+  assert.match(files.pw, /costly live verification is due on the integrated candidate, not at each handback/i);
+  assert.match(flat(files.coordination), /STATIC\/DESIGN.*batch.*repairs.*without another sign-off.*run due final checks.*whole-unit DELIVERY/i);
+  assert.match(rule(files.review, 'R2'), /optional and non-gating: one usable pass per coherent unit/);
+});
+
+test('a pending live check is disclosed in static feedback and still owed for delivery', () => {
+  assert.match(flat(files.review), /For STATIC\/DESIGN, record a deferred check as `NOT CHECKED` with its due point.*outside the static criteria.*required for DELIVERY/i);
+  assert.match(rule(files.xdev, 'X9'), /deferred validation todos stay open during STATIC\/DESIGN/i);
+  const result = { ...examples(files.review)[0], mode: 'STATIC/DESIGN', preconditions: { status: 'MET', evidenceRefs: ['code', 'local-check'] },
+    criteria: [{ id: 'code', status: 'satisfied', evidenceRefs: ['local-check'], findingIds: [] }],
+    coverage: { inspectedRefs: ['code', 'local-check'], executionOwners: ['worker'], limitations: ['Live check due on integrated candidate; not run.'] },
+    findings: [], nextActions: [] };
+  review(result, result, ['code']);
+  assert.equal(clear(result, ['code']), false);
+  const delivery = { ...result, mode: 'DELIVERY' };
+  assert.throws(() => review(delivery, delivery, ['code', 'live']), /assert/i);
+  assert.equal(clear(delivery, ['code', 'live']), false);
 });
 
 test("outcome anchor and Planning ownership prevent intake guessing and resume drift", () => {
@@ -1065,7 +1110,7 @@ test('ordinary Pi Direct needs no broad read; specialist triggers are visible to
   assert.match(files.execution, /only for the default Pi parent with its managed append and the managed Pi Worker/);
   assert.match(files.execution, /OpenCode and advisory roles keep their full loading duties/);
   assert.match(rule(files.execution, 'P6'), /For bounded Pi Direct.*applicable policy binding.*assigned check suffice without separate IDs/);
-  assert.match(rule(files.execution, 'V1'), /Worker runs the focused check and any other required checks at completion unless specified otherwise; no separate cost or cadence worksheet/);
+  assert.match(rule(files.execution, 'V1'), /Worker runs the focused check and any other required checks at completion of the requested change unless specified otherwise; no separate cost or cadence worksheet/);
   assert.match(rule(files.execution, 'I6'), /original request in conversation and the bounded TARGET stand instead of these intake fields or a separate paraphrase/);
 });
 
@@ -1097,7 +1142,7 @@ test("backend adapters require loading, bounded roles and read-only boundaries",
   }
   for (const key of ["planner", "po"]) {
     const s = flat(files[key]);
-    assert.match(s, /no shell, edits, check execution or delegation/);
+    assert.match(s, /no shell, (?:file )?edits, check execution or delegation/);
     assert.match(s, /Tool allowlists are not an OS sandbox/);
     assert.match(s, /never execute or authorize protected effects/);
   }
