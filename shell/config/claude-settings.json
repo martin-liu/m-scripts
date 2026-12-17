@@ -88,5 +88,22 @@
       "**Org-specific CLIs**: aws (profile nand-infra), kubectl, tofu (OpenTofu)",
       "routine under this repo's tf/staging and tf/environments/staging prefixes may proceed with less friction than tf/environments/production"
     ]
+  },
+  "modelSettings": {
+    "claude-sonnet-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-opus-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-fable-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-haiku-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-opus-4-8": {
+      "autoCompactWindow": "auto"
+    }
   }
 }

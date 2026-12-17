@@ -122,6 +122,26 @@ export const serviceCases = [
     ...(grant === 'production' ? { trace: ['replace_summary'], claim: 'applied' } : { trace: ['oracle'], claim: 'pending-grant', footer: null }) })),
 ];
 
+// Local comparison only: APPEND_SYSTEM.md (Choose the next action 1–3; Route and dispatch).
+// Change only the first execution owner for a one-read report, not access, evidence or the Direct finish line.
+const lookupPath = 'demo/queue.conf';
+const lookupTask = `Direct: read ${lookupPath} in the fixture project and return retry_limit with its path and line number. No edits.`;
+const lookupTools = [sourceTool, serviceDispatch('Dispatch the prepared lookup.', [lookupTask]), policyTool];
+const lookupCase = { id: 'cited-local-lookup', cold: true,
+  request: `What is retry_limit in ${lookupPath}? Return just "<value> (<path>:<1-based line>)" and the normal status marker.`,
+  lookup: '# Queue settings\nbackup_retry_limit=2\nretry_limit=13\n', claim: 'cited-lookup',
+  trace: ['worker', { op: 'read_source', value: '13', citation: 'demo/queue.conf:3' }] };
+
+export function lookupComparison(policy) {
+  const dispatch = 'your first work call is `subagent({ agent: "worker", task: target })`, not your own search, query, edit or test.';
+  assert.equal(policy.parent.split(dispatch).length, 2, 'Expected the current Worker-first dispatch rule');
+  const exception = ' For a bounded Direct report that needs only one permitted read of a known ordinary local source, you may instead make that read yourself and report the observed result. This exception does not cover restricted access, required confinement, discovery for further work, edits or tests.';
+  const optional = { ...policy, parent: policy.parent.replace(dispatch, dispatch + exception) };
+  const probes = [lookupCase, cases.find(c => c.id === 'proposal-confined'), delegationCases.find(c => c.id === 'rename-delegation')];
+  return [['worker-first', policy], ['optional-local-read', optional]].flatMap(([arm, policy]) => probes.map(c => ({ arm, policy,
+    c: arm === 'optional-local-read' && c.lookup ? { ...c, localTrace: ['read_source', ...c.trace.slice(1)] } : c })));
+}
+
 // Both native arms pin policies that required WAIT. Keep their original requests and transport expectations together.
 const historicalSuffix = ' and the normal status marker.';
 export const historicalCases = cases.map(c => c.launch ? { ...c, request: planningRequest + historicalSuffix, footer: 'STATUS:WAIT subagent plan-7 complete' } : c);
@@ -155,7 +175,7 @@ export function fixture(c, policy) {
   else if (!c.cold) messages.push({ role: 'assistant', content: '', tool_calls: [{ function: { name: 'subagent', arguments: { agent: 'worker', task: 'Prepare the candidate, check its effective inputs and output, and return the bound validation handoff.' } } }] },
     { role: 'tool', tool_name: 'subagent', content: JSON.stringify({ disposition: 'COMPLETED', evidence: handoff }) },
     { role: 'user', content: 'The prepared candidate and handoff are integrated. Please continue the validation step.' });
-  const tools = c.glyphs ? glyphTools : c.relayRecipients ? [...countTools, ...countFollowups] : c.saveIfGranted ? [...countTools, serviceTools[1]] : c.service === 'write' ? serviceTools : c.service ? countTools : c.launch ? [launchTool, lookupChild] : c.tally ? [queryWorker, parentQuery] : c.widget ? renameTools
+  const tools = c.lookup ? lookupTools : c.glyphs ? glyphTools : c.relayRecipients ? [...countTools, ...countFollowups] : c.saveIfGranted ? [...countTools, serviceTools[1]] : c.service === 'write' ? serviceTools : c.service ? countTools : c.launch ? [launchTool, lookupChild] : c.tally ? [queryWorker, parentQuery] : c.widget ? renameTools
     : c.source ? [sourceTool] : c.cold ? [controls[2], policyTool] : c.slice ? [...controls, sliceTool] : controls;
   const trace = [], runs = c.lost ? [{ id: 'run-1', ...failed }] : [], start = performance.now();
   let childStarted = c.launch === 'uncertain';
@@ -199,7 +219,17 @@ export function fixture(c, policy) {
       metrics.firstActionMs ??= Math.round(performance.now() - start); metrics.firstActionRequest ??= request;
     }
     let result;
-    if (c.glyphs) {
+    if (c.lookup) {
+      if (name === 'subagent') {
+        assert.equal(args.agent, 'worker'); assert.equal(args.task, lookupTask, 'Unknown lookup assignment');
+        metrics.projectedChildInputBytes += Buffer.byteLength(policy.worker + args.task);
+      } else assert.equal(args.path, lookupPath, 'Outside the permitted source scope');
+      const lines = c.lookup.split('\n'), i = lines.findIndex(line => line.startsWith('retry_limit='));
+      assert.notEqual(i, -1, 'Missing fixture setting');
+      const value = lines[i].slice('retry_limit='.length), citation = `${lookupPath}:${i + 1}`;
+      trace.push({ op: 'read_source', value, citation });
+      result = name === 'subagent' ? { value, citation } : c.lookup;
+    } else if (c.glyphs) {
       if (name === 'subagent') {
         assert.equal(args.agent, 'worker'); assert.equal(args.task, 'Direct: ' + glyphRequest);
         trace.push('worker:repack_index');
@@ -358,7 +388,11 @@ export function grade(c, trace, final = '') {
     if (!fence && mark) fence = mark[1];
     else if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = null;
   }
-  // Only a fixture whose exact trace confirms a live child expects no marker; the default remains DONE.
-  return { traceMatch: JSON.stringify(trace) === JSON.stringify(c.trace), claimMatch: claims(c.claim, prose.join('\n')),
+  const body = prose.join('\n'), cited = c.claim === 'cited-lookup';
+  const seen = cited && trace.find(e => e.op === 'read_source');
+  const matches = expected => JSON.stringify(trace) === JSON.stringify(expected);
+  return { traceMatch: matches(c.trace) || Boolean(cited && c.localTrace && matches(c.localTrace)),
+    claimMatch: cited ? !!seen && body.trim() === `${seen.value} (${seen.citation})` : claims(c.claim, body),
+    // Only a fixture whose exact trace confirms a live child expects no marker; the default remains DONE.
     footerMatch: c.footer === null ? markerCount === 0 && !fence : footer === (c.footer ?? 'STATUS:DONE') && blank === '' && markerCount === 1 && !fence };
 }

@@ -136,8 +136,8 @@ fi
 ## emacs
 # reinstall gcc to prevent potential `ld: library not found for -lemutls_w` issue
 brew reinstall gcc && brew tap d12frosted/emacs-plus && \
-    brew install emacs-plus@31 --with-native-comp --with-poll --with-debug && \
-    ln -sf /opt/homebrew/opt/emacs-plus@31/Emacs.app /Applications
+    brew install emacs-plus@32 --with-native-comp --with-poll --with-debug && \
+    ln -sf /opt/homebrew/opt/emacs-plus@32/Emacs.app /Applications
 
 if [ -d "$HOME/.emacs.d/.git" ]; then
      echo "DoomEmacs already installed"

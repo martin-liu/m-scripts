@@ -33,7 +33,9 @@ Read a changed file rather than request the same unchanged diff twice.
 
 ## Submission and preflight
 
-For every formal Review, bind `ORACLE_ASSIGNMENT v2` and copy the template below with its
+**Pi exception — explicitly enrolled single-criterion xdev DELIVERY only.** The host builds and sends the entire packet to a fresh, tool-free private Oracle. Its sealed criterion, candidate source, baseline diff (including tests) and raw approved-check evidence replace the assignment/submission template and policy reads for this verifier. Never add `ALREADY VERIFIED`, producer conclusions, tracker, prior verdicts or extra reads. The verifier judges the original outcome from the packet and returns the `oracle-review-result` below, citing packet anchors. Missing coverage or contradictory evidence cannot clear delivery. The parent still owns integration; all other Reviews and lanes keep their usual preflight, submission and evidence rules.
+
+For every other formal Review, bind `ORACLE_ASSIGNMENT` and copy the template below with its
 exact labels, sections and order. Fill every field; use N/A only where inapplicable. Fix an
 incomplete submission before launch. Use permitted evidence references instead of duplicating
 logs. Original instructions, sources and raw evidence precede parent conclusions. Keep historical
@@ -54,7 +56,7 @@ assessment. With no material change after a usable DELIVERY, do not redispatch i
 a terminal call with no usable result follows P21/R16.
 
 ```text
-REVIEW_SUBMISSION v2
+REVIEW_SUBMISSION
 Mode: DELIVERY | STATIC/DESIGN | BLOCKED_REVIEW
 Review contract: <exact accessible path + hash>
 Objective ID / goal revision:
@@ -120,12 +122,12 @@ If the cause is uncertain, distinguish observations from hypotheses: recommend t
 check that separates plausible causes and say what to do for each result. If no authorized
 remedy remains, name the condition that would unblock the unit instead of assigning infeasible work.
 
-Use this exact result fence and v2 JSON field structure in every mode, with no surrounding prose.
+Use this exact result fence and JSON field structure in every mode, with no surrounding prose.
 Values below illustrate a finding; use the assigned bindings, applicable fields (R8–R10) and actual evidence.
 
 ```oracle-review-result
 {
-  "version": 2, "mode": "DELIVERY", "reviewId": "<assigned Review ID>",
+  "mode": "DELIVERY", "reviewId": "<assigned Review ID>",
   "unitId": "<assigned Unit ID>", "snapshotId": "<assigned Snapshot ID>",
   "reasonCodes": [],
   "nextActions": [{
@@ -155,7 +157,7 @@ Values below illustrate a finding; use the assigned bindings, applicable fields 
 }
 ```
 
-- **R8** Echo assigned mode, Review ID, Unit ID and Snapshot ID verbatim. xdev results carry assigned stateRevision verbatim; non-xdev results omit it. Product bytes cannot identify semantic state. Version is 2; all shown fields/arrays are required, empty rather than fabricated.
+- **R8** Echo assigned mode, Review ID, Unit ID and Snapshot ID verbatim. xdev results carry assigned stateRevision verbatim; non-xdev results omit it. Product bytes cannot identify semantic state. All shown fields/arrays are required, empty rather than fabricated.
 - **R9** Preconditions status is MET or REVIEW_PRECONDITION_NOT_MET; unmet status includes that reason code and a blocking finding. Criteria are satisfied/not-satisfied/not-assessed, covering every assigned criterion; unmet material criteria have blocking finding IDs. Every prior finding receives resolved/unresolved/withdrawn/superseded status with evidence; an unresolved nonblocking observation may retain a reasoned defer/reject disposition and does not prevent clear delivery.
 - **R10** Every blocking issue has a stable finding ID and current-state evidence tied to a material assigned criterion or required invariant; no demonstrated material consequence means observation/advice, not a blocker. Missing required material validation/evidence or assessment preconditions is itself a material evidence failure, without needing a proven implementation bug. Every requiredAction has a falsifiable acceptance predicate. Deterministic claims require a mechanical predicate naming fixed inputs, a repeatable executable or rule-based static check and its expected result; where judgment is indispensable, name the authoritative criterion, concrete scenario/evidence and observable resolving condition, and explain why a mechanical check alone is insufficient. Oracle repairs incomplete predicates before returning; a non-conforming return is malformed, not delivery evidence, and the parent preserves it rather than inventing or weakening its predicate. No anonymous blocker, unsupported standard, vague “improve” or “ask Oracle again”. Locations use integer lineStart/lineEnd; requiredAction type implementation/validation/evidence/decision is optional.
 - **R11** A clear delivery assessment means DELIVERY mode, met preconditions, every material criterion satisfied and no blocking finding; the parent derives it from the result, never requests a ballot. BLOCKED_REVIEW cannot be clear. A deficient delivery assessment has unmet preconditions, unmet/unassessed material criteria or blocking findings.

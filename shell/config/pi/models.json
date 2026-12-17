@@ -19,7 +19,7 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 320000,
+          "contextWindow": 400000,
           "maxTokens": 64000,
           "input": [
             "text",
@@ -39,7 +39,7 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 320000,
+          "contextWindow": 400000,
           "maxTokens": 64000
         },
         {
@@ -56,8 +56,8 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 320000,
-          "maxTokens": 32000,
+          "contextWindow": 400000,
+          "maxTokens": 40000,
           "input": [
             "text",
             "image"
@@ -77,8 +77,8 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 320000,
-          "maxTokens": 32000,
+          "contextWindow": 400000,
+          "maxTokens": 40000,
           "input": [
             "text",
             "image"
@@ -98,8 +98,8 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 320000,
-          "maxTokens": 32000,
+          "contextWindow": 400000,
+          "maxTokens": 40000,
           "input": [
             "text",
             "image"
@@ -119,8 +119,8 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "contextWindow": 320000,
-          "maxTokens": 32000,
+          "contextWindow": 400000,
+          "maxTokens": 40000,
           "input": [
             "text",
             "image"

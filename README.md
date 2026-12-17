@@ -61,6 +61,10 @@ On a Mac with Pi installed, run `node tests/installed-pi-boundary.mjs` to check 
 child prompts and role catalog offline. Add `--strict-retirement` to check that the old role
 is no longer discoverable, not just hidden from the catalog.
 
+Type `/xdev <request>` in an idle Pi TUI to start or resume an objective. Pi keeps its contract
+and tracker under `.tmp/xdev/` at the Git worktree root, or in the current directory outside Git.
+Outside Git, xdev uses ordinary tracking without a sealed delivery receipt.
+
 Pi uses native auto-compaction. In the live TUI, the session supervisor can continue
 an eligible unfinished turn or verify a wait on a started subagent. An unverified
 wait is not proof that the child stopped. Automatic continuation has no turn-count

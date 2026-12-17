@@ -11,6 +11,7 @@ const paths = {
   pp: "shell/config/pi/APPEND_SYSTEM.md",
   planner: "shell/config/pi/agents/planner.md",
   po: "shell/config/pi/agents/oracle.md",
+  pd: "shell/config/pi/agents/oracle-delivery.md",
   pw: "shell/config/pi/agents/worker.md",
   op: "shell/config/opencode-agents/orchestrator.md",
   oo: "shell/config/opencode-agents/oracle.md",
@@ -23,6 +24,9 @@ const paths = {
   review: "skills/agent-review/references/review.md",
   unit: "shell/config/pi/agents/templates/reviewed_unit.md",
   xdev: "skills/xdev/SKILL.md",
+  closure: "skills/xdev/reference/closure.md",
+  enrollment: "skills/xdev/reference/pi-enrollment.md",
+  mermaid: "shell/config/pi/agents/references/mermaid.md",
   plan: "skills/xdev/templates/plan_and_track.md",
   sprint: "skills/xdev/templates/sprint_block.md",
 };
@@ -43,8 +47,7 @@ const positive = (v) => assert.ok(Number.isInteger(v) && v > 0);
 const enumValue = (v, allowed) => assert.ok(allowed.includes(v), `invalid enum ${v}`);
 
 function assignment(v) {
-  keys(v, ["version", "lane", "identity", "policyRefs", "basis", "state", "request"]);
-  assert.equal(v.version, 2);
+  keys(v, ["lane", "identity", "policyRefs", "basis", "state", "request"]);
   const requests = { Planning: "originate", Input: "assess-ownership", Review: "assess-current", Closure: "assess-candidate" };
   assert.ok(Object.hasOwn(requests, v.lane));
   keys(v.request, ["kind"]);
@@ -109,23 +112,23 @@ function actions(v, allowed) {
 }
 
 function advisory(v) {
-  keys(v, ["version", "dependencyId", "authorDecisionItems", "nextActions"]);
-  assert.equal(v.version, 2); nonempty(v.dependencyId);
+  keys(v, ["dependencyId", "authorDecisionItems", "nextActions"]);
+  nonempty(v.dependencyId);
   array(v.authorDecisionItems); assert.ok(v.authorDecisionItems.length);
   v.authorDecisionItems.forEach(decision);
   actions(v, ["execute", "discover", "validate"]);
 }
 
 function input(v) {
-  assert.equal(v.version, 1); nonempty(v.dependencyId);
+  nonempty(v.dependencyId);
   if (v.outcome === "AGENT_DECISION") {
-    keys(v, ["version", "dependencyId", "outcome", "selectedOption", "rationale",
+    keys(v, ["dependencyId", "outcome", "selectedOption", "rationale",
       "assumptions", "reconsiderationTrigger"]);
     for (const k of ["selectedOption", "rationale", "reconsiderationTrigger"]) nonempty(v[k]);
     array(v.assumptions);
   } else {
     assert.equal(v.outcome, "USER_INPUT_REQUIRED");
-    keys(v, ["version", "dependencyId", "outcome", "kind", "dependency", "question", "whyAgentCannotResolve"]);
+    keys(v, ["dependencyId", "outcome", "kind", "dependency", "question", "whyAgentCannotResolve"]);
     enumValue(v.kind, ["authorization", "access", "fact", "product-intent"]);
     for (const k of ["dependency", "question", "whyAgentCannotResolve"]) nonempty(v[k]);
   }
@@ -137,10 +140,9 @@ const clear = (v, materialIds) => v.mode === "DELIVERY" &&
   !v.findings.some((f) => f.blocking);
 
 function review(v, assigned, materialIds, priorIds = []) {
-  keys(v, ["version", "mode", "reviewId", "unitId", "snapshotId", "reasonCodes", "preconditions",
+  keys(v, ["mode", "reviewId", "unitId", "snapshotId", "reasonCodes", "preconditions",
     "criteria", "findings", "priorFindingResolutions", "coverage", "residualRisks",
     "authorDecisionItems", "nextActions"], assigned.stateRevision === undefined ? [] : ["stateRevision"]);
-  assert.equal(v.version, 2);
   enumValue(v.mode, ["DELIVERY", "STATIC/DESIGN", "BLOCKED_REVIEW"]);
   for (const k of ["mode", "reviewId", "unitId", "snapshotId"]) assert.equal(v[k], assigned[k]);
   if (assigned.stateRevision !== undefined) assert.equal(v.stateRevision, assigned.stateRevision);
@@ -195,7 +197,7 @@ function review(v, assigned, materialIds, priorIds = []) {
   if (v.mode !== "STATIC/DESIGN" && !clear(v, materialIds)) assert.ok(v.nextActions.length);
 }
 
-test("v2 examples parse and satisfy their distinct contracts", () => {
+test("Oracle examples parse and satisfy their distinct contracts", () => {
   const [a, p, i] = examples(files.advisory);
   assignment(a); advisory(p); input(i);
   const [r] = examples(files.review);
@@ -207,8 +209,8 @@ test("a Pi Planning handoff binds one unresolved decision; it is not a selected 
   const records = [...files.advisory.matchAll(/^```pi-planning-handoff\n([^`]+)\n```$/gm)];
   assert.equal(records.length, 1);
   const h = JSON.parse(records[0][1]);
-  keys(h, ["version", "outcome", "dependencyId", "assignmentRef", "decision", "consequence", "cheapChecks", "evidenceRefs"]);
-  assert.equal(h.version, 1); assert.equal(h.outcome, "PLANNER_NEEDED");
+  keys(h, ["outcome", "dependencyId", "assignmentRef", "decision", "consequence", "cheapChecks", "evidenceRefs"]);
+  assert.equal(h.outcome, "PLANNER_NEEDED");
   for (const k of ["dependencyId", "assignmentRef", "decision", "consequence"]) nonempty(h[k]);
   for (const k of ["cheapChecks", "evidenceRefs"]) { array(h[k]); assert.ok(h[k].length); h[k].forEach(nonempty); }
   assert.throws(() => advisory(h)); assert.throws(() => input(h));
@@ -217,7 +219,7 @@ test("a Pi Planning handoff binds one unresolved decision; it is not a selected 
   assert.match(policy, /reject stale, mixed, malformed or consumed handoffs/);
   assert.match(policy, /Planner returns the ordinary plan or a concrete blocker, never a second handoff/);
   const legacy = clone(examples(files.advisory)[1]);
-  legacy.nextActions[0].owner = "fixer"; advisory(legacy); // historical v2, not a Pi role to launch
+  legacy.nextActions[0].owner = "fixer"; advisory(legacy); // historical owner, not a Pi role to launch
   for (const owner of ["worker", "planner"]) {
     legacy.nextActions[0].owner = owner; assert.throws(() => advisory(legacy));
   }
@@ -235,7 +237,7 @@ test("assignments reject ballot, shortlist, missing basis and lane mismatch", ()
   ]) { const v = clone(a); mutate(v); assert.throws(() => assignment(v)); }
 });
 
-test("Oracle's v2 handoff carries the finish line independently of route and Review mode", () => {
+test("Oracle's handoff carries the finish line independently of route and Review mode", () => {
   const [a] = examples(files.advisory);
   assignment(a);
   assert.match(a.basis.intendedOutcome, /^working: .*freshly migrated dev database/);
@@ -244,7 +246,7 @@ test("Oracle's v2 handoff carries the finish line independently of route and Rev
   assert.match(handoff, /permission in `basis.authorizations`; a request to assess does not authorize repair/);
   assert.match(handoff, /original instructions and binding policy.*not from the route, lane or Review mode/);
   assert.match(handoff, /older assignments.*clear from the bound basis.*material conflict.*parent/);
-  const submission = files.review.split("REVIEW_SUBMISSION v2\n")[1].split("```\n")[0];
+  const submission = files.review.split("REVIEW_SUBMISSION\n")[1].split("```\n")[0];
   assert.match(flat(submission), /CONTRACT AND CRITERIA.*`basis.intendedOutcome`.*checks due for that target/);
   const policy = flat(files.review);
   assert.match(policy, /working `DELIVERY` Review judges local acceptance and binding invariants/i);
@@ -252,8 +254,8 @@ test("Oracle's v2 handoff carries the finish line independently of route and Rev
   for (const key of ["po", "oo"]) assert.match(flat(files[key]), /acceptance target in `basis.intendedOutcome`/);
 });
 
-test("every formal Review uses the submission template with the parent's own verification", () => {
-  const template = files.review.match(/^```text\n(REVIEW_SUBMISSION v2\n[\s\S]*?)\n```$/m)[1];
+test("only enrolled private Pi DELIVERY replaces the ordinary formal Review submission", () => {
+  const template = files.review.match(/^```text\n(REVIEW_SUBMISSION\n[\s\S]*?)\n```$/m)[1];
   assert.deepEqual(template.match(/^[A-Z][A-Z -]+$/gm), [
     "SNAPSHOT BINDING", "CONTRACT AND CRITERIA", "RAW EVIDENCE AND LIMITS", "ALREADY VERIFIED",
     "RECONCILED STATE", "COMPLETE PRIOR-FINDINGS BATCH", "REQUEST",
@@ -264,7 +266,10 @@ test("every formal Review uses the submission template with the parent's own ver
   assert.match(reflection, /Given ALREADY VERIFIED, what would an independent review of this batch add now\?/);
   assert.match(reflection, /local check or fix would settle the question, start there\. A due independent assessment needs no invented question/);
   const preflight = flat(files.review.split("## Submission and preflight")[1].split("## Result")[0]);
-  assert.match(preflight, /every formal Review[^.]*copy the template below[^.]*labels, sections and order/i);
+  assert.match(preflight, /explicitly enrolled single-criterion xdev DELIVERY only[^.]*\.[^.]*host builds and sends the entire packet to a fresh, tool-free private Oracle/i);
+  assert.match(preflight, /replace the assignment\/submission template and policy reads for this verifier/i);
+  assert.match(preflight, /all other Reviews and lanes keep their usual preflight, submission and evidence rules/i);
+  assert.match(preflight, /every (?:other )?formal Review[^.]*copy the template below[^.]*labels, sections and order/i);
   assert.match(preflight, /personally compare[^.]*criterion[^.]*candidate[^.]*raw evidence/i);
   assert.match(preflight, /Worker's summary is not verification[^.]*credit the actual execution owner/i);
   assert.match(preflight, /run the missing focused check yourself when permitted and feasible/i);
@@ -276,7 +281,7 @@ test("every formal Review uses the submission template with the parent's own ver
 });
 
 test("Pi batches related small units and requires new evidence before repeating delivery Review", () => {
-  const template = files.review.split("REVIEW_SUBMISSION v2\n")[1].split("```\n")[0];
+  const template = files.review.split("REVIEW_SUBMISSION\n")[1].split("```\n")[0];
   assert.match(template, /Covered work: <[^>]*IDs or names[^>]*>/);
   assert.match(flat(template), /after a usable DELIVERY[^>]*material correction or rebuttal[^>]*ALREADY VERIFIED/);
   const batch = flat(files.review.split("## Submission and preflight")[1].split("## Result")[0]);
@@ -309,7 +314,7 @@ test("input ownership keeps user and agent fields disjoint", () => {
   assert.throws(() => input(mixed));
   const missing = clone(i); delete missing.whyAgentCannotResolve;
   assert.throws(() => input(missing));
-  input({ version: 1, dependencyId: "D", outcome: "AGENT_DECISION",
+  input({ dependencyId: "D", outcome: "AGENT_DECISION",
     selectedOption: "Reversible default", rationale: "Evidence-backed",
     assumptions: [], reconsiderationTrigger: "Changed requirement" });
 });
@@ -402,7 +407,7 @@ test("clear delivery needs no invented finding or follow-up repair", () => {
 
 test("Pi Oracle uses a complete inline assignment but does not guess through a missing binding", () => {
   const role = flat(files.po);
-  assert.match(role, /the complete `ORACLE_ASSIGNMENT v2` and authoritative sources/);
+  assert.match(role, /the complete `ORACLE_ASSIGNMENT` and authoritative sources/);
   assert.match(role, /Accept a complete assignment inline; do not ask again for evidence already bound and supplied/);
   assert.match(role, /missing, unreadable or materially contradictory context[^.]*tell the orchestrator exactly what you need/);
   assert.match(role, /Continue when its reply fills the gap; otherwise report what remains unassessed instead of guessing or repeating the request/);
@@ -478,7 +483,7 @@ const guards = {
     P18: /^A worker result or terminal operation does not close an objective.*failed prerequisites block only dependents.*On every route, completing a turn, phase, plan or readiness report is not objective completion while required in-scope work remains\. A plan\/report-only objective may complete with clearly optional or out-of-scope follow-up; never relabel required work as optional\.$/,
     P19: /^Negative\/blocked conclusions requiring material semantic inference.*separate Planning premise assessment.*Different-path controls do not prove normal outcomes/,
     P20: /^Stop unfinished work only for.*ordinary Reviewed additionally permits Review-cap non-delivery under R16\. xdev uses its progress\/recovery and settlement rules, never a lifetime Review count as a stop reason\. Neither route permits an impossibility claim, waiver of delivery requirements, route evasion or automatic contact\.$/,
-    P21: /^Inspect Reviewed\/xdev background children only on completion or transport resume, never poll.*Never revive superseded work/,
+    P21: /^Inspect Reviewed\/xdev async children only on completion or transport resume, never poll.*Never revive superseded work/,
     P23: /^Ordinary Reviewed tasks durably bind logical task ID plus generation before dispatch.*material conflicts fail closed/,
     P24: /^Reviewed product delivery requires a clear final independent delivery assessment.*zero pending work.*Before those conditions hold, the parent must not describe the Reviewed\/xdev product or current snapshot as done, complete or ready; report 'implemented, unassessed', 'assessment deficient' or the exact outstanding condition\. Defined task\/transport statuses and factual completed substeps are unchanged\.$/,
     V1: /^Before implementation, assign checks to iteration, milestone or final validation.*criterion, exact command\/scenario, inputs, owner, expected result, cost\/duration.*due point and rerun trigger.*broad builds, image creation and long integration suites normally wait.*not every edit, Worker dispatch or Review correction.*may require an early expensive check.*Never weaken required final checks or expected outputs/,
@@ -536,6 +541,8 @@ const guards = {
     X16: /^Batch consecutive sprints sharing contract, invariants or validation.*not sprint boundaries.*preserve dispatch\/finding history.*xdev has no hard lifetime delivery-Review cap; R16's ordinary Reviewed allowance does not apply\. Continue while meaningful in-scope progress or viable materially distinct authorized recovery remains\..*record criterion or defect-class improvement, decisive new evidence or a supported next recovery action against the original-outcome anchor.*Cosmetic edits, renamed findings, new snapshots, repeated commands and narrowed goals are not progress\..*A failed causal correction or recurring class requires root-cause analysis and a materially changed repair\/validation mechanism, not an unchanged retry\. Obtain or reuse grouped recovery Planning under I2 when that substantive strategy remains unsettled; then execute through the next coherent boundary without per-edit consultations\. No fresh Review of a usable assessment without required new correction\/evidence; optional advice creates no mandatory cycle\. A confirmed-terminal generation with no usable result may be replaced under X7 on the unchanged eligible candidate; retain history, not a duplicate judgment\.$/,
     X17: /^A last\/only sprint assessment serves final whole-state assessment.*every non-closure todo satisfied/,
     X18: /^Routine active recovery needs no closure assessment.*Negative\/blocked\/unsuccessful closure.*revision-bound Oracle assessment.*Before proposing unsuccessful settlement, record supported proportionate materially distinct recovery courses, their attempted results or evidence-backed exclusions and why no viable authorized recovery remains.*finish other ready authorized work\. Review count, elapsed days, context pressure or an unchanged failed attempt do not establish exhaustion\..*identify viable materially distinct recovery or missing premise evidence as CONTINUE_REQUIRED\. It cannot prescribe unchanged repetition, waive independent delivery assessment or infer technical impossibility\.$/,
+  },
+  closure: {
     X19: /^Before dispatch at N, atomically record candidate ID\/revision N.*Oracle reads the entire exact plan/,
     X20: /^Bind assessment to candidate ID\/revision\/proposed Outcome\/task\/generation.*Conclusions are advisory: CONTINUE_REQUIRED retains active and identifies concrete ready authorized progress\/recovery or missing settlement evidence, even after many Reviews/,
     X21: /^Atomic assessment integration.*N to N\+1.*Only a substantive premise-changing event/,
@@ -549,6 +556,23 @@ function rule(text, id) {
   assert.ok(m, `missing rule ${id}`);
   return flat(m[1]);
 }
+test("optional procedures reach the actor at their decision, not every Pi turn", () => {
+  assert.match(files.pp, /Only when a Mermaid diagram would help, read `agents\/references\/mermaid\.md`/);
+  assert.doesNotMatch(files.pp, /stateDiagram-v2|subgraph-to-subgraph|xdev_prepare/);
+  assert.match(files.mermaid, /under 80 columns/);
+  assert.match(flat(files.mermaid), /Measure rendered width.*render as source/);
+  for (const parent of [files.pp, files.op]) assert.ok(parent.includes('xdev/SKILL.md'));
+  for (const oracle of [files.po, files.oo]) assert.ok(oracle.includes('xdev/SKILL.md'));
+  assert.match(files.xdev, /During projected read-only intake, before explicit enrollment, or when acting on or resuming a sealed contract, the parent must read `xdev\/reference\/pi-enrollment\.md` before proceeding/);
+  assert.match(files.enrollment, /before dispatch or edits.*`xdev_prepare`/);
+  assert.match(files.enrollment, /parent-only `xdev_check` by its approved ID.*eligible, not delivered/);
+  assert.match(files.enrollment, /host alone constructs and dispatches.*Never send the private role a task, steering or follow-up, or substitute another verdict/);
+  assert.match(files.xdev, /When X18 requires a separate assessment, the parent reads `xdev\/reference\/closure\.md` before proposing, dispatching, resuming or integrating it, and binds that reference for Oracle\. Oracle must read it before assessing/);
+  assert.match(files.xdev, /missing or stale, keep Outcome active/);
+  assert.doesNotMatch(files.xdev, /- \*\*X19\*\*|Closure returns one|\/xdev-enroll \/absolute/);
+  assert.match(flat(files.closure), /Closure returns one `oracle-closure-assessment` with: candidateId, stateRevision, proposedOutcome, taskId, generation, evidenceRefs, conclusion, rationale and nextActions/);
+});
+
 test("critical canonical duties and polarity controls remain load-bearing", () => {
   for (const [file, rules] of Object.entries(guards)) {
     for (const [id, pattern] of Object.entries(rules)) {
@@ -581,15 +605,15 @@ test("restored any-route, material-choice, dispatch-scope and clarification duti
     "restored duty lives in shared policy, not duplicated backend prose");
   // F003: Review submission is scoped to Review; Fixer keeps its TARGET.
   const x13 = rule(files.xdev, "X13");
-  assert.match(x13, /Review adds `REVIEW_SUBMISSION v2`/);
+  assert.match(x13, /Review adds `REVIEW_SUBMISSION`/);
   assert.match(x13, /Worker dispatches use their bounded TARGET only/);
   assert.throws(() => assert.match(x13.replace("Worker dispatches use their bounded TARGET only.", ""),
     /Worker dispatches use their bounded TARGET only\./));
   // The broadening defect F003 named: Review submission imposed on every dispatch.
-  const broadenedX13 = x13.replace("Review adds `REVIEW_SUBMISSION v2`,",
-    "Every dispatch uses `REVIEW_SUBMISSION v2`,");
+  const broadenedX13 = x13.replace("Review adds `REVIEW_SUBMISSION`,",
+    "Every dispatch uses `REVIEW_SUBMISSION`,");
   assert.throws(() => assert.match(broadenedX13,
-    /Advisory dispatches use `ORACLE_ASSIGNMENT v2` plus the bound record their lane requires: Review adds `REVIEW_SUBMISSION v2`/));
+    /Advisory dispatches use `ORACLE_ASSIGNMENT` plus the bound record their lane requires: Review adds `REVIEW_SUBMISSION`/));
   // F004: I7's outcome-only condition cannot be broadened to valid implementation choices.
   const i7 = rule(files.skill, "I7");
   assert.match(i7, /only for irreconcilable outcome readings/);
@@ -800,7 +824,7 @@ test("xdev reconciles a returned assessment on cold resume without replaying it 
   assert.throws(() => review(returned, { ...resumed.candidate, stateRevision: 9 }, ["C1"]));
   assert.throws(() => review({ ...returned, reviewId: "rev-1" }, resumed.candidate, ["C1"]));
   assert.match(rule(files.xdev, "X3"), /task generations\/status and integration, complete todos, prior findings, evidence and next due check/);
-  assert.match(rule(files.xdev, "X21"), /N to N\+1.*match the current candidate\/revision\/task\/generation and do not integrate an already settled result twice/);
+  assert.match(rule(files.closure, "X21"), /N to N\+1.*match the current candidate\/revision\/task\/generation and do not integrate an already settled result twice/);
   assert.match(rule(files.skill, "P21"), /missing dispatch receipt is not proof of termination.*never start a competing writer/);
   assert.match(flat(files.review), /do not repeat a usable assessment for advice or unchanged evidence.*confirmed-terminal call with no usable result may be replaced on the same eligible candidate.*retaining history and expenditure/);
 });
@@ -933,9 +957,9 @@ test("delivery batches preserve materiality and route-specific recovery without 
     ["xdev", "X18", "their attempted results or evidence-backed exclusions and why no viable authorized recovery remains", "the total Review count"],
     ["xdev", "X18", "identify viable materially distinct recovery or missing premise evidence as CONTINUE_REQUIRED", "stop after six Reviews despite viable recovery"],
     ["xdev", "X18", "It cannot prescribe unchanged repetition, waive independent delivery assessment or infer technical impossibility", "It may waive independent delivery assessment"],
-    ["xdev", "X22", "a lifetime Review count alone never supports it", "a lifetime Review count alone supports it"],
-    ["xdev", "X22", "never falsely discharged", "mark unfinished todos complete"],
-    ["xdev", "X23", "never DONE or an automatic user question", "emit DONE"],
+    ["closure", "X22", "a lifetime Review count alone never supports it", "a lifetime Review count alone supports it"],
+    ["closure", "X22", "never falsely discharged", "mark unfinished todos complete"],
+    ["closure", "X23", "never DONE or an automatic user question", "emit DONE"],
   ];
   for (const [file, id, before, after] of checks) {
     const text = rule(files[file], id);
@@ -963,7 +987,7 @@ test("xdev continues distinct recovery, rejects cosmetic progress and preserves 
     ["xdev", "X16", "No fresh Review of a usable assessment without required new correction/evidence", "Review unchanged deficiencies again"],
     ["xdev", "X16", "confirmed-terminal generation with no usable result", "still-active reviewer"],
     ["xdev", "X18", "Review count, elapsed days, context pressure or an unchanged failed attempt do not establish exhaustion", "Six Reviews establish exhaustion"],
-    ["xdev", "X20", "even after many Reviews", "unless six Reviews have started"],
+    ["closure", "X20", "even after many Reviews", "unless six Reviews have started"],
   ];
   for (const [file, id, before, after] of checks) {
     const text = rule(files[file], id);
@@ -1134,7 +1158,8 @@ test("backend adapters require loading, bounded roles and read-only boundaries",
     const s = flat(files[key]);
     assert.match(s, key === "pp" ? /Before an advisory dispatch or integration\/reuse of advice, read and bind `agents\/references\/advisory.md`/ : /Before any Oracle dispatch/);
     assert.match(s, /never assume the working directory is the repository/i);
-    assert.match(s, /ORACLE_ASSIGNMENT v2.*never a shortlist or requested verdict/);
+    assert.match(s, /ORACLE_ASSIGNMENT.*never a shortlist or requested verdict/);
+    if (key === "pp") assert.ok(s.includes("`ORACLE_ASSIGNMENT`"));
     assert.match(s, key === "pp"
       ? /integrate and self-review without adviser permission: verify coverage and material claims without redoing the task/
       : /Implement, self-review and validate locally without Oracle permission/);
@@ -1179,13 +1204,19 @@ test("backend adapters require loading, bounded roles and read-only boundaries",
 
 test("Pi launches independent Workers before waiting, but not at the expense of isolation or context", () => {
   const prompt = flat(files.pp), coordination = flat(files.coordination);
-  assert.match(prompt, /handoff and integration costs justify it, launch one Worker per independently verifiable deliverable before waiting; don't split dependent work by file or step/);
+  assert.match(prompt, /independent deliverables in separate async Worker calls before waiting/i);
+  assert.match(prompt, /each is ready and verifiable on its own/i);
+  assert.match(prompt, /time saved outweighs coordination and resource contention/i);
+  assert.match(prompt, /serialize dependent steps and writers you can't isolate/i);
   assert.match(prompt, /Read execution and `agents\/references\/coordination.md` before parallel\/long dispatch/);
   assert.match(coordination, /readers can share stable inputs, even in a dirty checkout/i);
-  assert.match(coordination, /concurrent writers on a clean source, use `worktree: true`/i);
-  assert.match(coordination, /dirty source, serialize writers unless each can use a distinct already-provisioned checkout containing the intended bytes/i);
-  assert.match(coordination, /do not commit or stash just to fan out.*verify its checkout path and starting inputs/i);
-  assert.match(coordination, /Assign separate ports, test databases and output paths where needed\. If isolation is uncertain, serialize the affected work\. Only you integrate results and write lifecycle records/);
+  assert.match(coordination, /isolated workspaces and resources \(ports, test databases, outputs\); otherwise serialize/i);
+  assert.match(coordination, /ordinary clean Git use `worktree: true`/);
+  assert.match(coordination, /dirty or non-Git sources use distinct existing workspaces containing the intended bytes as `cwd`, without a managed worktree/);
+  assert.match(coordination, /Never commit, stash or initialize Git just to fan out/);
+  assert.match(coordination, /writer verifies its workspace path and starting inputs, including uncommitted changes/);
+  assert.match(coordination, /Sealed xdev pins the checkout: serialize writers.*candidate unchanged during the parent-owned check/);
+  assert.match(coordination, /Only the parent integrates results and writes lifecycle records/);
   assert.match(prompt, /self-contained assignment; include applicable non-goals, invariants, contrary evidence, decisions and failures\. Don't assume inherited chat, tools or attachments/);
   assert.match(prompt, /For Reviewed bind the unit path\/hash; for xdev the exact plan path\/revision.*child-readable immutable copy of permitted material/);
 });
@@ -1286,23 +1317,55 @@ test("Pi teaches only genuine stop markers, not a required footer for unfinished
     "STATUS:BLOCKED external owner=<nonhuman-owner> <description>", "STATUS:BLOCKED exhausted <reason>",
   ]);
   for (const phrase of ["final line at column zero", "same physical line", "Human replies require user BLOCKED",
-    "PI_MAX_CONTINUATIONS=0", "Measure rendered width"]) assert.ok(transport.includes(phrase));
+    "PI_MAX_CONTINUATIONS=0"]) assert.ok(transport.includes(phrase));
   assert.match(transport, /missing or invalid stop marker continues the existing request/i);
   assert.match(transport, /make the tool call or dispatch Worker in this turn instead of announcing it/i);
-  assert.match(transport, /your own Oracle or Worker.*internal wait, not an external blocker/i);
-  assert.match(transport, /other authorized work is ready, do it now/i);
-  assert.match(transport, /confirmed-live child with automatic wake remains.*at most one sentence.*without a marker or timer/);
-  assert.match(transport, /lost wake, reconcile the existing run and partial work; an unreachable writer is not a stopped writer/);
+  assert.match(transport, /child wait is internal, not an external blocker/i);
+  assert.match(transport, /do ready authorized work first/i);
+  assert.match(transport, /confirmed-live async child.*native completion wake.*`Detached`.*launch call returned/i);
+  assert.match(transport, /don't poll it; if only that child remains.*at most one sentence.*without a marker or timer/i);
+  assert.match(transport, /lost wake.*reconcile the existing run and partial work; an unreachable writer is not a stopped writer/);
 });
 
-test("Pi books a scoped one-shot for a detached run, not for general stall prevention", () => {
-  const transport = files.pp.split("## Response transport\n")[1];
-  assert.match(transport, /no automatic wake, book one check at the next useful time/);
-  assert.match(transport, /only next action.*schedule_task\(\{ id, prompt, delayMs, waitForResult: true \}\).*end without a marker once confirmed/);
-  assert.match(transport, /`list_tasks`; reuse a matching one-shot with the same id and prompt/);
-  assert.match(transport, /check the existing run, never resubmit it.*rearm only if still pending/);
-  assert.match(transport, /Never schedule a just-in-case nudge/);
-  assert.match(rule(files.coordination, "P22"), /in Pi a confirmed one-shot check for a detached run that has no such event/);
+test("a long run without recoverable output and status stays with its async owner", () => {
+  const parent = flat(files.pp), worker = flat(files.pw);
+  for (const role of [parent, worker]) assert.match(role, /long unattended local scripts, prefer a tracked background command/i);
+  assert.match(parent, /detach it safely and recover its output and terminal status\. Otherwise keep the command attached/i);
+  assert.match(parent, /no watcher Worker or background substitute for sealed `xdev_check`/i);
+  assert.match(worker, /safely detach.*stdout and stderr in a per-run log.*recover its exit status or signal/i);
+  assert.match(worker, /otherwise keep the command attached; you already run as an async child/i);
+  assert.match(worker, /keep sealed writers attached/i);
+  assert.match(worker, /before long runs.*observed timings or progress.*bound that leaves time for handoff/i);
+  assert.match(worker, /on overrun or stall.*non-mutating diagnostics before safe cancellation or retry/i);
+});
+
+test("a noisy run with a promising log tail still needs a terminal result", () => {
+  const worker = flat(files.pw), coordination = flat(files.coordination);
+  assert.match(worker, /pending at handoff means `INCOMPLETE_REMEDIABLE`/i);
+  for (const role of [worker, coordination]) {
+    assert.match(role, /owner.{1,4}run ID.{1,4}log\/status location.{1,8}next useful check/i);
+    assert.match(role, /without losing required evidence/i);
+    assert.match(role, /disclose material truncation/i);
+  }
+  assert.match(coordination, /in the existing record/i);
+  assert.match(coordination, /new or relevant excerpts/i);
+  assert.match(coordination, /replace pending status with the actual exit or signal/i);
+  assert.match(coordination, /PID, launch receipt or log tail is not a terminal result/i);
+});
+
+test("a background command or external job without a wake gets one scoped check", () => {
+  const parent = flat(files.pp), procedure = flat(files.coordination);
+  assert.match(parent, /`agents\/references\/coordination.md` before [^.]*waiting on a background command or external job, uncertain waits/);
+  assert.match(parent, /for a background command or external job, prefer its completion event; without one, use the one-shot protocol/i);
+  assert.match(procedure, /only a background command or external job without a completion event remains/i);
+  assert.match(procedure, /schedule_task\(\{ id, prompt, delayMs, waitForResult: true \}\)/);
+  assert.match(procedure, /end without a marker only on confirmation/i);
+  assert.match(procedure, /on resume or uncertain receipt, use `list_tasks`/i);
+  assert.match(procedure, /reuse the same id and exact prompt; explicitly reselect a paused wait/i);
+  assert.match(procedure, /inspect the same run, never resubmit it.*rearm only if pending within budget/i);
+  assert.match(procedure, /cancel obsolete checks with `cancel_task`/i);
+  assert.match(procedure, /no speculative timers.*failed booking is no wake.*closing or switching sessions pauses timers/i);
+  assert.match(rule(files.coordination, "P22"), /in Pi a confirmed one-shot check for a background command or external job that has no such event/);
 });
 
 test("a saved next action is recoverable, not a wake or evidence that a writer stopped", () => {
@@ -1314,7 +1377,7 @@ test("a saved next action is recoverable, not a wake or evidence that a writer s
   assert.match(rule(files.xdev, "X6"), /Attach the runtime transport ID when the launch receipt arrives/);
   assert.match(rule(files.xdev, "X15"), /next supplied turn.*Do not replay/);
   assert.match(rule(files.review, "R1"), /later-sprint work open and explicitly outside this assessment/);
-  assert.match(rule(files.xdev, "X24"), /Each task returns only its own lane's record/);
+  assert.match(rule(files.closure, "X24"), /Each task returns only its own lane's record/);
 });
 
 test("objective-level completion rejects premature DONE and implied confirmation stops", () => {
@@ -1425,6 +1488,7 @@ const piWorkerFront = `---
 name: worker
 description: Delivers bounded research, summaries, investigation, implementation and validation.
 tools: read, grep, find, ls, bash, edit, write, resolve-library-id, query-docs, contact_supervisor
+subagentOnlyExtensions: ../extensions/worker-launch.ts
 async: true
 advertise: true
 systemPromptMode: replace
@@ -1468,7 +1532,7 @@ test("configured Pi reasoning models support their advertised inputs and effort 
     assert.equal(matching.length, 1, `${id} must be registered exactly once`);
     assert.deepEqual(matching[0], { id, name, api: "openai-responses", reasoning: true,
       thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
-      contextWindow: 320000, maxTokens: 32000, input: ["text", "image"] });
+      contextWindow: 400000, maxTokens: 40000, input: ["text", "image"] });
   }
 });
 
@@ -1494,7 +1558,7 @@ test("Pi exposes three child roles and uses role names throughout its active pro
   const dir = "shell/config/pi/agents/";
   const settings = JSON.parse(read("shell/config/pi/settings.json")).subagents;
   const definitions = readdirSync(new URL(`../${dir}`, import.meta.url)).filter((f) => f.endsWith(".md"));
-  // Only the exact retained definition may be hidden. Retirement removes both it and the override.
+  // The verifier is private in its own definition. Only the retained legacy role may use an override.
   const retained = definitions.includes("fixer.md");
   assert.deepEqual(settings.agentOverrides ?? {}, retained ? { fixer: { advertise: false } } : {});
   if (retained) {
@@ -1503,7 +1567,8 @@ test("Pi exposes three child roles and uses role names throughout its active pro
     assert.match(role, /exact bound `agents\/references\/execution\.md`/);
     assert.equal(createHash("sha256").update(role).digest("hex"), "0365666ec9098d4f01a5bc184267117848896ec39bba8013f9e0c73aa49a451f");
   }
-  const active = definitions.filter((f) => settings.agentOverrides?.[f.slice(0, -3)]?.advertise !== false);
+  assert.deepEqual(definitions.sort(), ["oracle-delivery.md", "oracle.md", "planner.md", "worker.md", ...(retained ? ["fixer.md"] : [])].sort());
+  const active = definitions.filter((f) => settings.agentOverrides?.[f.slice(0, -3)]?.advertise !== false && /^advertise: true$/m.test(read(dir + f)));
   assert.deepEqual(active.sort(), ["oracle.md", "planner.md", "worker.md"]);
   const sources = [paths.pp, ...active.map((f) => dir + f)];
   for (const root of [dir + "references/", dir + "templates/", "skills/agent-review/", "skills/xdev/"]) {
@@ -1515,6 +1580,24 @@ test("Pi exposes three child roles and uses role names throughout its active pro
       path.startsWith(dir) ? header.replace(/^model: .*$/m, "") : header);
     assert.doesNotMatch(text, /(?<![a-z0-9])(?:fixers?|coordinators?|terra|sol|astra|deepseek)(?![a-z0-9])/i, path);
   }
+});
+
+test("the private DELIVERY rubric stands alone and returns only the canonical result", () => {
+  const [header, body] = files.pd.slice(4).split("\n---\n");
+  assert.deepEqual(Object.fromEntries(header.split("\n").map(line => line.split(/: */))), {
+    name: "oracle-delivery", description: "Private packet-only DELIVERY assessor for an enrolled unit.",
+    tools: "", extensions: "", acceptanceRole: "read-only", async: "true", model: "gpt-6.2-sol", thinking: "xhigh",
+    advertise: "false", defaultContext: "fresh", systemPromptMode: "replace", inheritProjectContext: "false",
+    inheritGlobalContext: "false", inheritSkills: "false",
+  });
+  assert.doesNotMatch(body, /agents\/references\/|agent-review\/|oracle-input-assessment|ORACLE_ASSIGNMENT|ALREADY VERIFIED/);
+  assert.match(body, /cannot serve as an Input assessment/);
+  const records = examples(body); assert.equal(records.length, 1);
+  const [record] = records; review(record, record, ["<criterionId>"]);
+  const refs = [record.preconditions, ...record.criteria, ...record.findings].flatMap(v => v.evidenceRefs);
+  assert.ok(refs.length && refs.every(ref => ["goal", "candidate", "stdout", "stderr"].includes(ref)));
+  assert.match(body, /weakened assertion/); assert.match(body, /zero exit is not proof/);
+  assert.match(body, /truncated material prevents judgment/);
 });
 
 test("Pi routes by the decision needed, not by difficulty or the name of a wire record", () => {
@@ -1544,7 +1627,7 @@ test("Pi routes by the decision needed, not by difficulty or the name of a wire 
   assert.match(parent, /Input lane[^.]*match the recorded assignment to its completed assistant reply/);
   assert.match(parent, /Planning[^.]*cannot authorize contact/);
   assert.match(flat(files.skill), /OpenCode's `oracle` serves all four/);
-  assert.match(files.planner, /Accept only the Planning lane of `ORACLE_ASSIGNMENT v2`/);
+  assert.match(files.planner, /Accept only the Planning lane of `ORACLE_ASSIGNMENT`/);
   assert.deepEqual(files.planner.match(/`oracle-[\w-]+`/g), ["`oracle-advisory-result`"]);
   assert.deepEqual(files.po.match(/`oracle-[\w-]+`/g), ["`oracle-advisory-result`", "`oracle-review-result`", "`oracle-input-assessment`", "`oracle-closure-assessment`"]);
 });

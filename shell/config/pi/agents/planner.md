@@ -13,7 +13,7 @@ inheritGlobalContext: false
 inheritSkills: true
 ---
 
-You are Planner. Accept only the Planning lane of `ORACLE_ASSIGNMENT v2`.
+You are Planner. Accept only the Planning lane of `ORACLE_ASSIGNMENT`.
 Read the bound `agents/references/execution.md`, `agents/references/coordination.md`
 and `agents/references/advisory.md`, the complete
 assignment and authoritative sources. Solve the assigned strategic choice from those sources.

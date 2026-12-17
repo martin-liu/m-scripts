@@ -292,6 +292,314 @@ async function proposes(pi, branch, over = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Enrolled xdev host boundary (disposable Git checkout; no provider or real runs).
+// ---------------------------------------------------------------------------
+function gateHarness(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-enrolled-")));
+  const repo = join(root, "repo"), configFile = join(root, "contract.json"), store = join(root, "sealed");
+  const session = join(root, "session.jsonl"), request = "Keep this exact request.\nPreserve  two spaces.";
+  const data = { request, repo, plan: join(repo, "plan.md"), paths: ["product"], nonGoals: [], limits: [],
+    criteria: [{ id: "C1", expect: "The fixture prints the approved value", checks: ["T1"] }],
+    checks: [{ id: "T1", cwd: ".", argv: [process.execPath, "-e", "console.log('candidate-output')"], expect: "candidate-output" }] };
+  // Borrow only the existing local HEAD. No history creation, checkout, hooks or network.
+  const clone = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "clone", "--quiet", "--shared", "--no-checkout", fileURLToPath(new URL("..", import.meta.url)), repo]);
+  assert.equal(clone.status, 0, clone.stderr?.toString());
+  writeFileSync(join(repo, "product"), "before\n"); writeFileSync(data.plan, "private tracker\n");
+  writeFileSync(session, '{"type":"session"}\n'); writeFileSync(configFile, JSON.stringify(data));
+  const branch = [], messages = [], commands = new Map(), notices = [], spawns = [];
+  const ctx = { ...UI, cwd: repo, sessionManager: { getSessionFile: () => session, getBranch: () => branch, buildSessionProjection: () => ({ messages }) },
+    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (...msg) => notices.push(msg) }, abort: () => notices.push(["abort"]) };
+  const h = { ctx, request, repo, store, session, branch, notices, spawns, messages, configFile, root };
+  const start = (reason = "startup") => {
+    const pi = makePi(); let active = ["read"];
+    pi.registerCommand = (name, command) => commands.set(name, command.handler);
+    pi.getActiveTools = () => active; pi.setActiveTools = names => { active = names; };
+    pi.appendEntry = (customType, data) => branch.push({ type: "custom", customType, data });
+    pi.events = makeBus(req => {
+      if (req.method === "status") return rpcTargetedStatus(req.params.runId, "running");
+      assert.equal(req.method, "spawn"); spawns.push(req);
+      if (h.failSpawn) throw Error("lost RPC acknowledgement");
+      const call = `rpc-spawn-${req.requestId}`, id = "review-child", dir = join(root, id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "status.json"), JSON.stringify({ runId: id, mode: "single", state: "running", sessionId: session, toolCallId: call, steps: [{ agent: "oracle-delivery", status: "running" }] }));
+      pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { id, agent: "oracle-delivery", asyncDir: dir, mode: "single", cwd: req.params.cwd, sessionId: session, toolCallId: call });
+      return { details: { runId: id, asyncId: id, asyncDir: dir, mode: "single", toolCallId: call } };
+    });
+    mod.registerSessionSupervisor(pi, { tasksDir: join(root, "scheduler"), xdevRoot: store });
+    pi.emit("session_start", { reason }, ctx); h.pi = pi;
+  };
+  const prepare = (text, source = "interactive") => {
+    const [{ images }] = h.pi.emit("input", { text, source }, ctx);
+    h.pi.emit("before_agent_start", { messageType: "user", prompt: text, images }, ctx);
+    return async (delivered = text) => {
+      const message = user(delivered);
+      await Promise.all(h.pi.emit("message_start", { message }, ctx));
+      branch.push({ type: "message", message }); messages.push(message);
+    };
+  };
+  const send = (text, source, delivered) => prepare(text, source)(delivered);
+  const command = (name, value = "", context = ctx) => commands.get(name)(value, context);
+  const enrolled = () => branch.findLast(e => e.customType === mod.GATE_ENTRY)?.data;
+  const state = () => JSON.parse(readFileSync(join(store, enrolled().run, "gate.json"), "utf8"));
+  const boundary = async (last = DONE, over = {}) => { messages.splice(0, messages.length, user(request), assistant(last)); return handlerFor(h.pi, "agent_before_settle")(boundaryEvent(messages, over), ctx); };
+  const check = () => h.pi.tools.get("xdev_check").execute("check-call", { checkId: "T1" }, undefined, undefined, ctx);
+  const close = () => h.pi.emit("session_shutdown", {}, ctx);
+  t.after(close); // Preserve this disposable system-temp checkout and native receipts for diagnosis.
+  start(); return Object.assign(h, { prepare, send, command, enrolled, state, boundary, check, close, start });
+}
+
+function nativeHandback(dir, session, runId, agent, text, extra = {}) {
+  const transcriptPath = join(dir, "child.jsonl");
+  const msg = { ...assistant(text), stopReason: "stop" };
+  writeFileSync(transcriptPath, `["initial prompt"]\n${JSON.stringify({ version: 1, source: "async", agent, runId, childIndex: 0, recordType: "message", sourceEventType: "message_end", role: "assistant", message: msg })}\n`);
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ state: "complete", mode: "single", runId, sessionId: session, steps: [{ agent, status: "complete", transcriptPath }], ...extra }));
+}
+
+const slashInput = (h, text, over = {}, ctx = h.ctx) => h.pi.emit("input", { text, source: "interactive", ...over }, ctx)[0];
+const prepareRoute = (h, args) => h.pi.tools.get("xdev_prepare").execute("prepare", args, undefined, undefined, h.ctx);
+const intakeCall = (h, toolName) => h.pi.emit("tool_call", { toolName, input: {} }, h.ctx)[0];
+const sealFixture = { route: "sealed", criterion: "product contains after", paths: ["product"], test: "product.test.mjs", expect: "The product assertion passes" };
+
+test("/xdev creates one workspace, seals an existing test before mutation, and reuses the original gate on reopen", async t => {
+  const h = gateHarness(t), text = "/xdev Fix  product.\nKeep tests.";
+  h.ctx.cwd = join(h.repo, "subdir"); mkdirSync(h.ctx.cwd); // The tracker and sealed check still belong to the Git root.
+  const file = join(h.repo, ".tmp/xdev/fix-product-keep-tests/contract.json");
+  writeFileSync(join(h.repo, "product.test.mjs"), "import assert from 'node:assert/strict'; import {readFileSync} from 'node:fs'; assert.equal(readFileSync('product','utf8').trim(), 'after');\n");
+  const deliver = h.prepare(text);
+  assert.deepEqual(h.pi.getActiveTools(), ["read", "ls", "find", "grep", "xdev_prepare"]); assert.equal(existsSync(file), false);
+  assert.equal((await prepareRoute(h, sealFixture)).isError, true);
+  await deliver();
+  const draft = JSON.parse(readFileSync(file)); assert.equal(draft.request, text.slice(6)); assert.equal(draft.route, "intake");
+  assert.equal(existsSync(draft.plan), true); assert.equal(h.enrolled(), undefined);
+  for (const tool of ["write", "edit", "bash", "subagent", "subagent_launch", "unknown"]) assert.equal(intakeCall(h, tool).block, true);
+  assert.equal(intakeCall(h, "read"), undefined);
+  assert.match((await h.boundary()).entries.at(-1).content, /intake.*open/i);
+  for (const change of [{ test: "sh -c anything" }, { argv: ["node", "-e", ""] }, { test: "missing.test.mjs" }, { paths: ["../outside"] }]) {
+    assert.equal((await prepareRoute(h, { ...sealFixture, ...change })).isError, true);
+    assert.equal(h.enrolled(), undefined);
+  }
+  h.close(); h.start("startup"); assert.equal(h.pi.userMessages.length, 0); assert.equal(intakeCall(h, "bash").block, true);
+  assert.equal(slashInput(h, "/xdev A different objective").action, "handled"); assert.match(h.notices.at(-1)[0], /different.*active/i);
+  const result = await prepareRoute(h, sealFixture); assert.notEqual(result.isError, true, JSON.stringify(result));
+  const pin = h.enrolled(), sealed = JSON.parse(readFileSync(file)); assert.equal(pin.run, draft.run);
+  assert.equal(sealed.request, draft.request); assert.deepEqual(sealed.paths, ["product", "product.test.mjs"]);
+  assert.deepEqual(h.pi.getActiveTools(), ["read", "xdev_check"]); assert.equal(intakeCall(h, "subagent"), undefined);
+  const baseline = h.state().baseline.id, first = await h.check(); assert.notEqual(first.isError, true); assert.notEqual(h.state().receipts[0].exit, 0);
+  writeFileSync(join(h.repo, "product"), "after\n"); assert.notEqual((await h.check()).isError, true); assert.equal(h.state().receipts[0].exit, 0);
+  await h.boundary(); assert.equal(h.spawns.length, 1);
+  const before = h.state(); writeFileSync(file, JSON.stringify({ ...sealed, request: "changed mirror" }));
+  h.close(); h.start("startup"); assert.equal(h.pi.userMessages.length, 0);
+  assert.equal(slashInput(h, text).action, "handled"); assert.equal(h.pi.userMessages.length, 1);
+  assert.deepEqual(h.state(), before); assert.equal(h.state().baseline.id, baseline); assert.equal(h.spawns.length, 1);
+  assert.equal(slashInput(h, text).action, "handled"); assert.equal(h.pi.userMessages.length, 1);
+  const suffix = h.pi.emit("context", { messages: [] }, h.ctx)[0].messages.at(-1).content;
+  assert.ok(suffix.includes(draft.request)); assert.doesNotMatch(suffix, /changed mirror/);
+});
+
+test("/xdev outside Git starts ordinary work in the current directory and resumes the same tracker", async t => {
+  const h = gateHarness(t), cwd = join(h.root, "plain"), cmd = "/xdev Plan this release";
+  mkdirSync(cwd); h.ctx.cwd = cwd; h.pi.setActiveTools(["read", "write"]);
+  const deliver = h.prepare(cmd);
+  assert.deepEqual(h.pi.getActiveTools(), ["read", "write"]);
+  assert.equal(existsSync(join(cwd, ".tmp")), false, "no workspace before exact delivery");
+  await deliver();
+  const dir = join(cwd, ".tmp/xdev/plan-this-release"), file = join(dir, "contract.json"), saved = readFileSync(file);
+  const { repo, request, route, plan } = JSON.parse(saved);
+  assert.deepEqual([repo, request, route, plan], [cwd, cmd.slice(6), "ordinary", join(dir, "plan_and_track.md")]);
+  assert.match(h.notices.at(-1)[0], /ordinary.*no Git worktree/i);
+  assert.equal(h.enrolled(), undefined); assert.equal(existsSync(h.store), false); assert.equal(existsSync(join(cwd, ".git")), false);
+  const tracker = readFileSync(plan);
+  h.close(); h.start(); assert.equal(h.pi.userMessages.length, 0);
+  assert.match(h.pi.emit("context", { messages: [] }, h.ctx)[0].messages.at(-1).content, /Ordinary xdev/);
+  assert.equal(slashInput(h, cmd).action, "handled"); assert.equal(h.pi.userMessages.length, 1);
+  assert.deepEqual(readFileSync(file), saved); assert.deepEqual(readFileSync(plan), tracker);
+  await h.send("Unrelated Direct request");
+  assert.equal(slashInput(h, cmd).action, "handled"); assert.match(h.notices.at(-1)[0], /not bound/);
+});
+
+test("/xdev does not fall back to ordinary work when Git metadata is broken", t => {
+  const h = gateHarness(t), dir = join(h.root, "broken");
+  mkdirSync(dir); h.ctx.cwd = dir; writeFileSync(join(dir, ".git"), "broken gitfile\n");
+  assert.equal(slashInput(h, "/xdev Keep this safe").action, "handled");
+  assert.match(h.notices.at(-1)[0], /invalid gitfile/i); assert.equal(existsSync(join(dir, ".tmp")), false);
+  const nested = join(h.root, "damaged", "nested"); mkdirSync(nested, { recursive: true }); mkdirSync(join(dirname(nested), ".git"));
+  h.ctx.cwd = nested; assert.equal(slashInput(h, "/xdev Keep this safe").action, "handled");
+  assert.match(h.notices.at(-1)[0], /Cannot resolve the Git worktree/); assert.equal(existsSync(join(nested, ".tmp")), false);
+});
+
+test("/xdev broad work keeps the whole request and tracker; an unbound colliding workspace is not adopted", async t => {
+  const h = gateHarness(t), words = "Build API and client", cmd = `/xdev ${words}`;
+  await h.send(cmd); const file = join(h.repo, ".tmp/xdev/build-api-and-client/contract.json"), draft = JSON.parse(readFileSync(file));
+  const trackerBytes = readFileSync(draft.plan);
+  const route = await prepareRoute(h, { route: "ordinary", reason: "API and client need independent acceptance checks" });
+  assert.notEqual(route.isError, true); assert.equal(JSON.parse(readFileSync(file)).request, words);
+  assert.equal(h.enrolled(), undefined); assert.equal(existsSync(h.store), false); assert.equal(intakeCall(h, "subagent"), undefined);
+  h.close(); h.start(); assert.deepEqual(h.pi.getActiveTools(), ["read"]);
+  assert.match(h.pi.emit("context", { messages: [] }, h.ctx)[0].messages.at(-1).content, /Ordinary xdev/);
+  assert.equal(slashInput(h, cmd).action, "handled"); assert.equal(h.pi.userMessages.length, 1);
+  assert.deepEqual(readFileSync(draft.plan), trackerBytes);
+  await h.send("An unrelated Direct request"); const before = readFileSync(file);
+  for (const name of [cmd, "/xdev Build API and client!"]) {
+    assert.equal(slashInput(h, name).action, "handled"); assert.match(h.notices.at(-1)[0], /not bound/);
+  }
+  assert.deepEqual(readFileSync(file), before); assert.deepEqual(readFileSync(draft.plan), trackerBytes);
+});
+
+test("/xdev rejects noninteractive, queued, altered or attached input and never seals from the checkout", async t => {
+  const h = gateHarness(t), text = "/xdev Keep this", dir = join(h.repo, ".tmp/xdev/keep-this");
+  for (const over of [{ source: "extension" }, { source: "rpc" }, { streamingBehavior: "steer" }, { images: [{}] }])
+    assert.equal(slashInput(h, text, over).action, "handled");
+  assert.equal(slashInput(h, text, {}, { ...h.ctx, mode: "rpc" }).action, "handled");
+  assert.equal(slashInput(h, "/xdev").action, "handled"); assert.equal(existsSync(dir), false);
+  await h.send(text, "interactive", "/xdev Changed"); assert.equal(existsSync(dir), false); assert.deepEqual(h.notices.at(-1), ["abort"]);
+  await h.send(text); const path = join(dir, "contract.json"), bytes = readFileSync(path);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(bytes), checks: [{ argv: ["unapproved"] }] }));
+  assert.equal((await prepareRoute(h, { route: "ordinary", reason: "wide scope" })).isError, true);
+  assert.equal(intakeCall(h, "write").block, true); assert.equal(h.enrolled(), undefined);
+  await h.send("Different human input"); assert.equal(intakeCall(h, "write"), undefined);
+  assert.equal((await prepareRoute(h, sealFixture)).isError, true);
+});
+
+test("/xdev resolves manifest checks to fixed offline argv and includes the selected input in the goal", async t => {
+  const { intakeDecision } = await import("../shell/config/pi/extensions/session-supervisor/xdev-intake.ts");
+  const h = gateHarness(t), i = { repo: h.repo, run: "test", objective: "Fix product" };
+  for (const [testName, manifest, bytes, argv] of [["cargo-test", "Cargo.toml", "[package]\nname = 'fixture'", ["cargo", "test", "--offline"]],
+    ["npm-test", "package.json", JSON.stringify({ scripts: { test: "node --test" } }), ["npm", "--offline", "test"]]]) {
+    const args = { ...sealFixture, test: testName };
+    assert.throws(() => intakeDecision(i, args), /Missing/);
+    writeFileSync(join(h.repo, manifest), bytes);
+    const { goal } = intakeDecision(i, args);
+    assert.deepEqual(goal.checks[0].argv, argv); assert.deepEqual(goal.paths, ["product", manifest]);
+  }
+  writeFileSync(join(h.repo, "package.json"), "{}"); assert.throws(() => intakeDecision(i, { ...sealFixture, test: "npm-test" }), /No existing npm test script/);
+});
+
+test("xdev staging declares the check before provider selection, never grants authority, and rolls back on mismatch", async t => {
+  const h = gateHarness(t);
+  await h.command("xdev-enroll", h.configFile);
+  const deliver = h.prepare(h.request);
+  assert.ok(h.pi.getActiveTools().includes("xdev_check"));
+  assert.equal((await h.check()).isError, true);
+  await deliver(`${h.request} `);
+  assert.equal(h.enrolled(), undefined); assert.deepEqual(h.pi.getActiveTools(), ["read"]);
+  assert.deepEqual(h.notices.at(-1), ["abort"]);
+});
+
+test("xdev enrollment consumes only an exact delivered root TUI human turn; Direct has no new schema", async t => {
+  const h = gateHarness(t);
+  assert.equal(h.pi.tools.has("xdev_check"), false);
+  await assert.rejects(h.command("xdev-enroll", h.configFile, { ...h.ctx, mode: "rpc" }), /root TUI/);
+  await assert.rejects(h.command("xdev-enroll", "contract.json"), /absolute/);
+  await h.command("xdev-enroll", h.configFile);
+  await h.send(h.request, "extension"); assert.equal(h.enrolled(), undefined);
+  await h.send(h.request, "interactive", `${h.request} `); // transformed after the input hook
+  assert.equal(h.enrolled(), undefined); assert.deepEqual(h.notices.at(-1), ["abort"]);
+  await h.send(h.request); assert.equal(h.enrolled(), undefined, "a stale arm is not reusable");
+  await h.command("xdev-enroll", h.configFile);
+  const deliver = h.prepare(h.request);
+  assert.ok(h.pi.getActiveTools().includes("xdev_check"), "Pi snapshots declarations before the delivered message");
+  assert.equal((await h.check()).isError, true, "staging a schema never grants execution");
+  await deliver();
+  assert.ok(h.enrolled(), JSON.stringify(h.notices)); assert.ok(h.pi.getActiveTools().includes("xdev_check"));
+  await assert.rejects(h.command("xdev-enroll", h.configFile), /already enrolled/);
+  const replace = h.prepare("A different human request");
+  assert.deepEqual(h.pi.getActiveTools(), ["read"], "the first Direct call must not inherit the predecessor's schema");
+  await replace();
+  assert.deepEqual(h.pi.getActiveTools(), ["read"]);
+  assert.equal((await h.check()).isError, true); assert.equal(await h.boundary(), undefined);
+  h.close(); h.start(); await assert.rejects(h.command("xdev-resume"), /No bound/);
+});
+
+test("xdev premature DONE gives the missing proof, compaction restores exact goal, and cold reopen does no work", async t => {
+  const h = gateHarness(t); await h.command("xdev-enroll", h.configFile); await h.send(h.request);
+  const draft = await h.boundary(); assert.equal(draft?.continue, true); assert.match(draft.entries.at(-1).content, /receipt|xdev_check/i);
+  await Promise.all(h.pi.emit("agent_settled", {}, h.ctx)); assert.equal(h.pi.userMessages.length, 0, "never nudge alongside a proposed hold draft");
+  assert.equal(h.branch.some(e => e.customType === "session-supervisor:closed-request:v1"), false);
+  h.pi.emit("session_before_compact", {}, h.ctx); h.pi.emit("session_compact", {}, h.ctx);
+  await new Promise(resolve => setTimeout(resolve, 2));
+  const project = () => h.pi.emit("context", { messages: [assistant("compacted summary")] }, h.ctx)[0].messages.at(-1).content;
+  const projection = project();
+  const { request, ...contract } = JSON.parse(readFileSync(join(h.store, h.enrolled().run, "goal.v1.json"), "utf8"));
+  assert.deepEqual(JSON.parse(projection.split("\n")[1]), contract, "all sealed fields except the separately rendered request");
+  assert.equal(projection.split(request).length, 2, "one verbatim multiline request, even without the original history");
+  assert.match(projection, /Remaining obligations: C1, delivery\. Outcome: active/);
+  const prev = mod.currentRuntimeInstanceId(); h.close(); mod.setRuntimeInstanceIdForTests("new-process-xdev");
+  try {
+    h.start(); assert.equal(h.spawns.length, 0); assert.equal(h.pi.userMessages.length, 0); assert.equal(project(), projection);
+    await h.command("xdev-resume"); assert.equal(h.pi.userMessages.length, 1);
+    assert.equal(h.pi.userMessages[0].message.details.request, h.enrolled().request);
+    await assert.rejects(h.command("xdev-resume"), /already waking/);
+  } finally { mod.setRuntimeInstanceIdForTests(prev); }
+});
+
+test("xdev waits for native writer exit and explicit integration, dispatches one blind RPC, then settles without a second DONE", async t => {
+  const h = gateHarness(t); await h.command("xdev-enroll", h.configFile); await h.send(h.request);
+  const call = "worker-call", id = "worker-child", dir = join(h.root, id); mkdirSync(dir);
+  h.pi.emit("tool_execution_start", { toolName: "subagent", toolCallId: call, args: { agent: "worker", task: "Producer's private opinions" } }, h.ctx);
+  assert.equal((await h.check()).isError, true, "unacknowledged writer blocks");
+  h.pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { id, agent: "worker", mode: "single", toolCallId: call, cwd: h.repo, asyncDir: dir, sessionId: h.session });
+  writeFileSync(join(h.repo, "product"), "candidate\n");
+  nativeHandback(dir, h.session, id, "worker", "Worker says PASS", { toolCallId: call, processTerminal: { runnerProcessInstanceId: "pid-A" } });
+  assert.equal((await h.check()).isError, true, "handback is not process exit");
+  writeFileSync(join(dir, "process-terminal.json"), JSON.stringify({ version: 1, runId: id, runnerProcessInstanceId: "pid-A", state: "observed", observedAt: 2,
+    instances: [{ kind: "runner", processInstanceId: "pid-A", closeObservedAt: 2, exitCode: 0, signal: null }] }));
+  assert.equal((await h.check()).isError, true, "runner exit with unknown writer set cannot pass");
+  const candidate = { version: 1, runId: id, runnerProcessInstanceId: "pid-A", writers: { "0": [] } };
+  writeFileSync(join(dir, "process-terminal-candidate.json"), JSON.stringify({ ...candidate, expectedWriters: { "0": 1 } }));
+  assert.equal((await h.check()).isError, true, "unobserved expected writer blocks");
+  writeFileSync(join(dir, "process-terminal-candidate.json"), JSON.stringify({ ...candidate, expectedWriters: { "0": 0 } }));
+  h.pi.emit("message_start", { message: { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: id, agent: "worker" }] } } }, h.ctx);
+  const checked = await h.check(); assert.notEqual(checked.isError, true, JSON.stringify(checked));
+  assert.equal(h.state().tasks[0].integration, "integrated");
+  await h.boundary(); assert.equal(h.spawns.length, 1); assert.equal(h.state().outcome, "active");
+  const req = h.spawns[0], packet = JSON.parse(req.params.task), bind = packet.binding;
+  assert.equal(req.params.agent, "oracle-delivery"); assert.equal(dirname(req.params.cwd), join(h.store, ".review"));
+  assert.match(req.params.cwd.slice(dirname(req.params.cwd).length + 1), /^[a-f0-9]{64}$/); assert.deepEqual(readdirSync(req.params.cwd), []);
+  assert.deepEqual(req.params.agentContract, { version: 1 }); assert.deepEqual(req.params.intercomBridge, { mode: "off" });
+  assert.doesNotMatch(req.params.task, /Producer's private opinions|Worker says PASS/);
+  const clear = { mode: "DELIVERY", reviewId: bind.reviewId, unitId: bind.unitId, snapshotId: bind.snapshotId, stateRevision: bind.stateRevision,
+    reasonCodes: [], nextActions: [], preconditions: { status: "MET", evidenceRefs: ["goal", "candidate", "stdout"] }, criteria: [{ id: "C1", status: "satisfied", evidenceRefs: ["candidate", "stdout"], findingIds: [] }],
+    findings: [], priorFindingResolutions: [], coverage: { inspectedRefs: ["goal", "candidate", "stdout"], executionOwners: ["parent"], limitations: [] }, residualRisks: [], authorDecisionItems: [] };
+  const review = h.state().review, returned = { role: "custom", customType: "subagent-notify", details: { runs: [{ agent: "oracle-delivery", runId: review.runId }] } };
+  nativeHandback(join(h.root, review.runId), h.session, review.runId, "oracle-delivery", `\`\`\`oracle-review-result\n${JSON.stringify(clear)}\n\`\`\``, { toolCallId: `rpc-spawn-${review.id}` });
+  h.pi.emit("message_start", { message: returned }, h.ctx);
+  await h.boundary("Review returned."); // marker-free native-return path
+  const sealed = h.state(); assert.equal(sealed.outcome, "delivered"); assert.equal(sealed.rev, review.atRev + 1);
+  h.pi.emit("message_start", { message: returned }, h.ctx); await Promise.all(h.pi.emit("agent_settled", {}, h.ctx));
+  assert.deepEqual(h.state(), sealed); h.close(); h.start(); await h.command("xdev-resume");
+  assert.deepEqual(h.state(), sealed); assert.equal(h.spawns.length, 1); assert.equal(h.pi.userMessages.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+for (const veto of ["abort", "queued replacement", "provider error"]) test(`xdev ${veto} never dispatches or settles an eligible candidate`, async t => {
+  const h = gateHarness(t); await h.command("xdev-enroll", h.configFile); await h.send(h.request); await h.check();
+  const over = veto === "queued replacement" ? { context: { contextMessages: [user(h.request), assistant(DONE)], pendingMessages: [user("new human objective")] } }
+    : { outcome: veto === "abort" ? "aborted" : "error" };
+  await h.boundary(DONE, over); await Promise.all(h.pi.emit("agent_settled", { aborted: veto === "abort" }, h.ctx));
+  assert.equal(h.spawns.length, 0); assert.equal(h.state().outcome, "active");
+  if (veto === "abort") { h.close(); h.start("resume"); await assert.rejects(h.command("xdev-resume"), /interrupted/); }
+  if (veto === "queued replacement") { await h.send("new human objective"); assert.deepEqual(h.pi.getActiveTools(), ["read"]); }
+});
+
+test("xdev uncertain dispatch never resends; only matching private native START can reattach a lost acknowledgement", async t => {
+  const h = gateHarness(t); await h.command("xdev-enroll", h.configFile); await h.send(h.request); await h.check(); h.failSpawn = true;
+  await h.boundary(); const pending = h.state().review; assert.equal(pending.status, "launching");
+  const held = await h.boundary(); assert.match(held.entries.at(-1).content, /uncertain/i); assert.equal(h.spawns.length, 1);
+  const id = "event-after-timeout", dir = join(h.root, id), { cwd } = h.spawns[0].params; mkdirSync(dir);
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ state: "running", runId: id, sessionId: h.session, toolCallId: `rpc-spawn-${pending.id}` }));
+  const start = { id, asyncDir: dir, agent: "oracle-delivery", mode: "single", cwd, sessionId: h.session };
+  h.pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { ...start, id: "unrelated-private-run", toolCallId: "rpc-spawn-unrelated" });
+  await h.boundary(); assert.equal(h.state().review.runId, null, "an unrelated private start cannot adopt the packet");
+  h.pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { ...start, toolCallId: `rpc-spawn-${pending.id}` });
+  h.close(); h.start("reload"); assert.equal(h.pi.userMessages.length, 0);
+  await h.boundary(); assert.equal(h.spawns.length, 1); assert.equal(h.state().review.runId, id);
+  nativeHandback(dir, h.session, id, "oracle-delivery", "STATUS:DONE", { toolCallId: `rpc-spawn-${pending.id}` });
+  const notice = { role: "custom", customType: "subagent-notify", details: { runs: [{ agent: "oracle-delivery", runId: id }] } };
+  h.pi.emit("message_start", { message: notice }, h.ctx);
+  const deficient = await h.boundary("The private child returned."); assert.match(deficient.entries.at(-1).content, /canonical oracle-review-result/);
+  assert.equal(h.state().outcome, "active"); assert.equal(h.spawns.length, 1);
+});
+
 // Registration and the notification transport (unchanged behaviour)
 // ---------------------------------------------------------------------------
 
@@ -318,6 +626,7 @@ test("default factory registers every lifecycle handler via pi.on", () => {
       "session_shutdown",
       "session_start",
       "session_tree",
+      "tool_call",
       "tool_execution_start",
       "ui_prompt_start",
     ],
@@ -4803,7 +5112,7 @@ test("a trailing entry never resurrects an older WAIT, CONTINUE or DONE", async 
 // Oracle Option D. A `STATUS:BLOCKED user oracle=<run-id> dependency=<id>` is a
 // user escalation ONLY when the extension witnessed the referenced async run
 // start as Oracle in this parent session during the current request epoch, that
-// run COMPLETED SUCCESSFULLY, and its actual final result carries a versioned
+// run COMPLETED SUCCESSFULLY, and its actual final result carries a fenced
 // `USER_INPUT_REQUIRED` assessment with a matching dependency id and a matching
 // `USER_QUESTION:` line. Everything else repairs or notifies; nothing here
 // grants authorization.
@@ -4853,7 +5162,7 @@ function makeAsyncDir({ dir, state = "complete", result = "", exitCode = state =
  */
 function oracleResult({ extraAssessments = [], ...overrides } = {}) {
   const assessment = {
-    version: 1, outcome: "USER_INPUT_REQUIRED", dependencyId: "dep-1", kind: "product-intent",
+    outcome: "USER_INPUT_REQUIRED", dependencyId: "dep-1", kind: "product-intent",
     dependency: "The requested outcomes are mutually exclusive.", question: "Which of the three options?",
     whyAgentCannotResolve: "The supplied criteria do not distinguish these outcomes.", ...overrides,
   };
@@ -4995,7 +5304,6 @@ test("an Oracle result that recommends an agent decision cannot authorize a user
   // Use the bare ```json compatibility path, which has no type tag to fall back
   // on, so the outcome check itself is what must reject this record.
   const agentDecision = `\`\`\`json\n${JSON.stringify({
-    version: 1,
     dependencyId: "dep-1",
     outcome: "AGENT_DECISION",
     selectedOption: "option-b",
@@ -5232,12 +5540,12 @@ test("F4 coverage: an incomplete TERMINAL run with no pending wake owner is reje
 test("an Oracle Review result, an absent record, duplicates, a wrong dependency, and a mismatched question all fail", async () => {
   const cases = [
     ["a Review-shaped result with no assessment", "## Verdict: PASS\n\nNo blockers found.\n", BLOCKED_USER("oracle-a", "dep-1")],
-    ["two assessment records", oracleResult({ dependencyId: "dep-1", extraAssessments: [{ version: 1, dependencyId: "dep-1", outcome: "USER_INPUT_REQUIRED", kind: "fact", question: "Which of the three options?" }] }), BLOCKED_USER("oracle-a", "dep-1")],
+    ["two assessment records", oracleResult({ dependencyId: "dep-1", extraAssessments: [{ dependencyId: "dep-1", outcome: "USER_INPUT_REQUIRED", kind: "fact", question: "Which of the three options?" }] }), BLOCKED_USER("oracle-a", "dep-1")],
     ["a different dependency id", oracleResult({ dependencyId: "dep-other" }), BLOCKED_USER("oracle-a", "dep-1")],
     ["a mismatched question line", oracleResult({ dependencyId: "dep-1" }), parentBlockedMessage("oracle-a", "dep-1", { questionLines: ["A totally different question?"] })],
     ["zero question lines", oracleResult({ dependencyId: "dep-1" }), parentBlockedMessage("oracle-a", "dep-1", { questionLines: [] })],
     ["two question lines", oracleResult({ dependencyId: "dep-1" }), parentBlockedMessage("oracle-a", "dep-1", { questionLines: ["Which of the three options?", "Or this one?"] })],
-    ["a wrong record version", oracleResult({ dependencyId: "dep-1", version: 2 }), BLOCKED_USER("oracle-a", "dep-1")],
+    ["an obsolete version field", oracleResult({ dependencyId: "dep-1", version: 1 }), BLOCKED_USER("oracle-a", "dep-1")],
     ...Object.entries({
       "unknown ownership kind": { kind: "strategy" }, "missing dependency": { dependency: undefined },
       "blank rationale": { whyAgentCannotResolve: "  " }, "mixed agent fields": { selectedOption: "use A" },
@@ -5741,13 +6049,12 @@ test("F5: an invalid declaration never authorizes a question, only repair", asyn
   }
 });
 
-test("parseUserInputAssessment accepts version 1 only and exactly one record", () => {
+test("parseUserInputAssessment accepts exactly one record with the current fields", () => {
   const good = oracleResult({ dependencyId: "dep-1" });
   const parsed = mod.parseUserInputAssessment(good);
   assert.equal(parsed.dependencyId, "dep-1");
   assert.equal(parsed.outcome, "USER_INPUT_REQUIRED");
-  // The semantic record uses the JSON number 1, not a coerced version string.
-  assert.equal(mod.parseUserInputAssessment(oracleResult({ version: "1" })), null);
+  assert.equal(mod.parseUserInputAssessment(oracleResult({ version: 1 })), null, "no versioned alternative");
   for (const kind of ["authorization", "access", "fact", "product-intent"]) {
     assert.equal(mod.parseUserInputAssessment(oracleResult({ kind })).kind, kind);
   }
@@ -5762,12 +6069,11 @@ test("parseUserInputAssessment accepts version 1 only and exactly one record", (
   // rely on. Regression: a mutated outcome check once let AGENT_DECISION through
   // this path and silently relabelled it USER_INPUT_REQUIRED.
   assert.equal(
-    mod.parseUserInputAssessment("```json\n{\n  \"version\": 1,\n  \"outcome\": \"AGENT_DECISION\",\n  \"dependencyId\": \"dep-1\",\n  \"selectedOption\": \"option-b\"\n}\n```"),
+    mod.parseUserInputAssessment("```json\n{\n  \"outcome\": \"AGENT_DECISION\",\n  \"dependencyId\": \"dep-1\",\n  \"selectedOption\": \"option-b\"\n}\n```"),
     null,
     "a bare-fenced AGENT_DECISION must not parse as a user-input assessment",
   );
   const decisionWithInfo = "```oracle-input-assessment\n" + JSON.stringify({
-    version: 1,
     outcome: "AGENT_DECISION",
     dependencyId: "dep-1",
     selectedOption: "option-b",
@@ -5779,7 +6085,7 @@ test("parseUserInputAssessment accepts version 1 only and exactly one record", (
   );
   // Two assessment records are ambiguous, so unusable.
   assert.equal(
-    mod.parseUserInputAssessment(oracleResult({ extraAssessments: [{ version: 1, dependencyId: "dep-1", outcome: "USER_INPUT_REQUIRED", question: "Which?" }] })),
+    mod.parseUserInputAssessment(oracleResult({ extraAssessments: [{ dependencyId: "dep-1", outcome: "USER_INPUT_REQUIRED", question: "Which?" }] })),
     null,
   );
 });
@@ -5815,7 +6121,7 @@ test("contact needs an actual Input return, not a different lane or a documented
   const input = oracleResult().trimEnd();
   const closure = '```oracle-closure-assessment\n{"conclusion":"CONTINUE_REQUIRED"}\n```';
   const handoff = `\`\`\`pi-planning-handoff\n${JSON.stringify({
-    version: 1, outcome: "PLANNER_NEEDED", dependencyId: "dep-1", assignmentRef: "planning/g1",
+    outcome: "PLANNER_NEEDED", dependencyId: "dep-1", assignmentRef: "planning/g1",
     decision: "Choose a migration path", consequence: "Changes compatibility", cheapChecks: ["Both paths pass the compatibility check"], evidenceRefs: ["compatibility results"],
   })}\n\`\`\``;
   for (const [label, result] of [
@@ -5893,7 +6199,7 @@ test("an earlier valid assessment plus a later duplicate makes the result unusab
   // makes the record set ambiguous, so the whole result is unusable. (A trailing
   // UNRELATED json block is not an assessment and does not compete - see the
   // parser test below.)
-  const result = `${oracleResult({ dependencyId: "dep-early" })}\nLater prose.\n\n${'```oracle-input-assessment\n{\n  "version": 1,\n  "outcome": "USER_INPUT_REQUIRED",\n  "dependencyId": "dep-early",\n  "question": "Which of the three options?"\n}\n```'}\n`;
+  const result = `${oracleResult({ dependencyId: "dep-early" })}\nLater prose.\n\n${'```oracle-input-assessment\n{\n  "outcome": "USER_INPUT_REQUIRED",\n  "dependencyId": "dep-early",\n  "question": "Which of the three options?"\n}\n```'}\n`;
   const dir = makeAsyncDir({ dir: "/async/oracle-last", result });
   const { pi, ctx } = armedObserved({ runs: [{ runId: "oracle-last", agent: "oracle", asyncDir: dir }] });
   const capture = captureStdout();
@@ -10503,7 +10809,9 @@ test("installed Pi preserves input identity across skill/template expansion, con
     pi.emit("agent_settled", { aborted: true }, ctx);
     assert.equal(await session._preparePrompt(expanded, { source: "extension" }), undefined);
     const images = Array.from({ length: count }, (_, i) => ({ type: "image", data: String(i), mimeType: "image/png" }));
-    const trigger = await session._preparePrompt(command, { source: "interactive", images: count ? images : undefined });
+    const prepared = await session._preparePrompt(command, { source: "interactive", images: count ? images : undefined });
+    // Pi 1.8 constructs the user trigger in prompt(); 1.7 returned it from _preparePrompt().
+    const trigger = prepared.messageType ? prepared : { messageType: "user", prompt: prepared.text, images: prepared.images };
     assert.equal(trigger.prompt, expected);
     assert.deepEqual(trigger.images, images, "every attachment survives the transform");
     const [message] = await session._prepareRun(trigger);

@@ -1,4 +1,17 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { basename, resolve } from "node:path";
+import { activeGate, guardedMutation, openGate, WORKER_BINDING, type GatePin } from "./session-supervisor/xdev-gate.ts";
+
+const privateRole = "oracle-delivery";
+const reserved = { block: true, reason: "The private DELIVERY verifier accepts only its host-built packet. Do not launch, steer or resume it." };
+const readActions = new Set(["get", "status", "list", "events", "result", "guide"]);
+function targetsPrivate(input: Record<string,unknown>, branch: readonly any[]): boolean {
+  // Include old request generations: private runs never become steerable on resume or replacement.
+  const fields = record(input.options) ? { ...input.options, ...input } : input;
+  const targets = [fields.id, fields.dir, fields.runId, fields.resume, fields.toolCallId].filter((v): v is string => typeof v === "string" && !!v.trim()).map(v => basename(v.trim()));
+  return targets.some(t => branch.some(e => e?.type === "custom" && ["pi:xdev:transport:v1","session-supervisor:provenance:v1"].includes(e.customType) && (e.data?.agent === privateRole || e.data?.role === privateRole) && [e.data.runId,e.data.call].some(id => typeof id === "string" && id.startsWith(t))));
+}
+const groupPrivate = (v:unknown): boolean => Array.isArray(v) && v.some(c => record(c) && (String(c.agent).trim() === privateRole || groupPrivate(c.parallel)));
 
 // Project-only discovery omits user settings; these pi-subagents aliases can select bundled roles.
 const bundledAliases = new Set(["developer", "coder", "implementer", "develop", "advisor"]);
@@ -19,9 +32,28 @@ function groupHasWorker(group: unknown): boolean {
 
 /** Bind new orchestrator assignments to fresh context, user roles, model pins and return contracts. */
 export default function workerLaunch(pi: ExtensionAPI) {
-  pi.on("tool_call", (event) => {
-    if (event.toolName !== "subagent" && event.toolName !== "subagent_launch") return;
+  // Read child-only bindings at registration, while the native runner has installed its environment.
+  const childEnv = process.env.PI_SUBAGENT_EXTENSION_BINDINGS;
+  let child: GatePin | undefined, badBinding = false;
+  if (childEnv) try { child = JSON.parse(childEnv)[WORKER_BINDING]; } catch { badBinding = true; }
+  pi.on("tool_call", (event, ctx) => {
     const input = event.input as Record<string, unknown>;
+    if (badBinding) return {block:true,reason:"Malformed host child-extension binding"};
+    const pin = child ?? activeGate(ctx?.sessionManager?.getSessionFile?.() ?? "");
+    if (pin) {
+      const reason = guardedMutation(pin,event.toolName,input,ctx?.cwd ?? process.cwd());
+      if (reason) return {block:true,reason};
+    }
+    if (event.toolName !== "subagent" && event.toolName !== "subagent_launch") return;
+    if (String(input.agent).trim() === privateRole || [input.tasks,input.chain,input.parallel,record(input.args) && input.args.tasks].some(groupPrivate)) return reserved;
+    if ((specified(input.action) && !readActions.has(String(input.action))) || specified(input.resume) || event.toolName === "subagent_launch") {
+      if (targetsPrivate(input,ctx?.sessionManager?.getBranch?.() ?? [])) return reserved;
+    }
+    if (specified(input.extensionBindings) && record(input.extensionBindings) && WORKER_BINDING in input.extensionBindings || record(input.options) && record(input.options.extensionBindings) && WORKER_BINDING in input.options.extensionBindings) return {block:true,reason:"The enrolled Worker binding is host-owned"};
+    if (pin) {
+      if (child || event.toolName !== "subagent_launch" && specified(input.action) && !readActions.has(String(input.action))) return {block:true,reason:"Enrolled work allows fresh direct assignments and read-only run inspection only"};
+      if (!specified(input.action) && (event.toolName !== "subagent" || !["worker","oracle","planner"].includes(String(input.agent).trim()) || specified(input.resume))) return directOnly;
+    }
     if (event.toolName === "subagent_launch") {
       // runs.run/runs.all exposes the resolved child here. Only a refusal or a task edit
       // reaches execution; adding scope/contract to this event would do nothing.
@@ -67,6 +99,17 @@ export default function workerLaunch(pi: ExtensionAPI) {
         return { block: true, reason: `Launch ${role} with its canonical return; do not substitute a host gate or output schema.` };
       }
     }
-    input.options = { ...options, context: "fresh", agentScope: "user", agentContract: { version: 1 } };
+    if (pin) {
+      if ([input,options].some(f => specified(f.machine) || specified(f.runner) || specified(f.extensionBindings) || f.artifacts === false || f.worktree === true || f.isolation === "worktree" || (specified(f.async) && f.async !== true))) return {block:true,reason:"Enrolled work requires a local async child with native receipts and the host guard"};
+      if (role === "worker") {
+        try {
+          const {goal} = openGate(pin);
+          if (specified(input.cwd) && resolve(ctx?.cwd ?? process.cwd(),String(input.cwd)) !== goal.repo) return {block:true,reason:"Use the sealed repository for the enrolled Worker"};
+          input.cwd = goal.repo;
+        } catch (e) { return {block:true,reason:`Enrolled Worker held: ${String(e)}`}; }
+      }
+      input.async = true;
+    }
+    input.options = { ...options, context: "fresh", agentScope: "user", agentContract: { version: 1 }, ...(pin && role === "worker" ? {extensionBindings:{[WORKER_BINDING]:pin}} : {}) };
   });
 }

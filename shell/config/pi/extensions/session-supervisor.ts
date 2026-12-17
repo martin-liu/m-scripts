@@ -7,7 +7,15 @@
 
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { enrollGate, openGate, setActiveGate, GATE_ENTRY, type GatePin } from "./session-supervisor/xdev-gate.ts";
+
+import { INTAKE_ENTRY, createWorkspace, finishView, intakeDecision, intakePrompt, intakeReads, isIntake, prepareSchema, projectRoot, tracker, verifyWorkspace, workspaceVacant, type Intake } from "./session-supervisor/xdev-intake.ts";
+
+export { GATE_ENTRY };
+const GATE_TRANSPORT = "pi:xdev:transport:v1";
+const GATE_SUFFIX = "pi:xdev:contract:v1";
 import { asRecord, AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, LONE_STATUS_WORD, MAX_RESULT_ARTIFACT_BYTES, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PAYLOAD_FREE_STATUSES, PAYLOAD_REQUIRED_STATUSES, PROSE_JOINER, PROTOCOL_LINE, PROVENANCE_CUSTOM_TYPE, QUOTED_STATUS_MENTION_FOR, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, START_FORM_EVENTS, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations } from "./session-supervisor/protocol.ts";
 import type { ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorHandlerResult, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
 
@@ -352,6 +360,8 @@ export function registerSessionSupervisor(
      * ownership contract and is deliberately not offered.
      */
     tasksDir?: string;
+    /** Disposable gate store for offline lifecycle tests. */
+    xdevRoot?: string;
     /**
      * Injected clock, so a test can drive due-time arithmetic without real time.
      * Defaults to `Date.now`.
@@ -403,6 +413,10 @@ export function registerSessionSupervisor(
   const forgetInputs = () => {
     inputSources = new WeakMap();
     startingInput = undefined;
+    startingArm = enrollment = undefined;
+    startingSlash = submitted = undefined;
+    declarePrepare(objective?.route === "intake" && !pin);
+    declareCheck(!!pin); // An interrupted prepare must not leave a staged declaration behind.
   };
 
   // --- Observed-run ledger -------------------------------------------------
@@ -1405,8 +1419,211 @@ export function registerSessionSupervisor(
       // best-effort only
     }
   };
+  // A pin belongs to one delivered request, not to the session as a whole. Only
+  // the command arms enrollment; input text and model-authored messages cannot.
+  let pin: GatePin | undefined;
+  let enrollment: { session: string; config: Record<string, unknown> } | undefined;
+  const armTokens = new WeakMap<object, NonNullable<typeof enrollment>>();
+  let startingArm: typeof enrollment;
+  let objective: Intake | undefined;
+  type Slash = Pick<Intake, "objective" | "repo" | "route" | "session"> & { text: string; images: unknown[] };
+  let submitted: Slash | undefined, startingSlash: Slash | undefined;
+  let inputFence = 0;
+  // A first /xdev may precede Pi's first journal flush. Bind its delivered
+  // turn to the branch entry before allowing preparation or cold restoration.
+  const intakeInputSaved = (i: Intake, branch: unknown[]) => {
+    // The first binding precedes the human message; a later ordinary-route decision does not.
+    const at = branch.findIndex(raw => {
+      const e = asRecord(raw), d = asRecord(e?.data);
+      return e?.type === "custom" && e.customType === INTAKE_ENTRY && (d?.route === "intake" || (d?.route === "ordinary" && i.route === "ordinary")) &&
+        d.session === i.session && d.request === i.request && d.run === i.run && d.repo === i.repo && d.objective === i.objective;
+    });
+    if (at < 0) return false;
+    const words = deliveredUserText(branch.slice(at + 1).find(raw => asRecord(asRecord(raw)?.message)?.role === "user"));
+    return typeof words === "string" && /^\/xdev\s/.test(words) && words.slice(6) === i.objective;
+  };
+  let queuedGateBoundary = false;
+  let gateDraft = false;
+  let checkRegistered = false;
+  let transportFault = "";
+  type Transport = { call: string; role: string; runId: string | null; dir?: string; cwd?: string; admitted?: boolean; witness?: string };
+  const transport = new Map<string, Transport>();
+  const rootSession = (ctx: SupervisorContext | undefined) => isTui(ctx) && !process.env.PI_SUBAGENT_CHILD &&
+    !process.env.PI_SUBAGENT_PARENT_SESSION && !!ctx && isAbsolute(sessionTranscriptPath(ctx));
+  const boundPin = (ctx: SupervisorContext | undefined) => pin && rootSession(ctx) && pin.session === sessionTranscriptPath(ctx) &&
+    pin.request === wakeRequest() ? pin : undefined;
+  const declareCheck = (enabled: boolean) => {
+    if (enabled && !checkRegistered) registerCheck();
+    if (!checkRegistered) return;
+    const tools = api.getActiveTools?.();
+    if (tools && tools.includes("xdev_check") !== enabled) api.setActiveTools?.(enabled ? [...tools, "xdev_check"] : tools.filter(t => t !== "xdev_check"));
+  };
+  const mountPin = (next?: GatePin) => {
+    if (pin) setActiveGate(pin.session, null);
+    pin = next;
+    transport.clear();
+    queuedGateBoundary = false;
+    transportFault = "";
+    gateDraft = false;
+    if (pin) setActiveGate(pin.session, pin);
+    declareCheck(!!pin);
+  };
+  const saveTransport = (row: Transport) => {
+    if (!pin) return;
+    if (transport.get(row.call)?.runId && transport.get(row.call)?.runId !== row.runId) {
+      transportFault = "conflicting native launch receipts";
+    }
+    transport.set(row.call, row);
+    try { api.appendEntry!(GATE_TRANSPORT, { run: pin.run, ...row, fault: transportFault }); }
+    catch { transportFault = "could not persist native launch receipt"; }
+  };
+  const readOnlyRole = (role: unknown) => role === "oracle" || role === "planner" || role === "oracle-delivery";
+  const privateStart = (event: Record<string, unknown>) => {
+    if (!pin || event.sessionId !== pin.session) return;
+    const role = event.agent, runId = event.id ?? event.runId;
+    if (typeof role !== "string" || typeof runId !== "string" || !runId || (readOnlyRole(role) && role !== "oracle-delivery")) return;
+    const call = typeof event.toolCallId === "string" ? event.toolCallId : `unbound:${runId}`;
+    const prior = transport.get(call);
+    if (prior && prior.role !== role) transportFault = "native launch role mismatch";
+    saveTransport({ ...prior, call, role, runId, dir: isAbsolutePath(event.asyncDir) ? event.asyncDir : undefined,
+      cwd: event.mode === "single" && !event.parentWorkflowRunId && isAbsolutePath(event.cwd) ? event.cwd : undefined });
+  };
+  // pi-subagents 0.90 runs ordinary Pi children *inside* its detached runner.
+  // An exact, explicit empty set for step 0 is proof; a missing writer list is not.
+  const writerSetClosed = (dir: string, runId: string, proof: Record<string, unknown>) => {
+    const candidate = readJsonArtifact(join(dir, "process-terminal-candidate.json"), readFile);
+    if (candidate?.version !== 1 || candidate.runId !== runId || candidate.runnerProcessInstanceId !== proof.runnerProcessInstanceId) return false;
+    const expected = asRecord(candidate.expectedWriters), writers = asRecord(candidate.writers);
+    const count = expected?.["0"], recorded = writers?.["0"], instances = proof.instances;
+    if (!expected || Object.keys(expected).length !== 1 || !writers || Object.keys(writers).length !== 1 ||
+        !Array.isArray(recorded) || count !== recorded.length || !Array.isArray(instances) || instances.length !== recorded.length + 1) return false;
+    const runner = instances.filter(i => i?.kind === "runner");
+    if (runner.length !== 1 || runner[0].processInstanceId !== proof.runnerProcessInstanceId || !Number.isFinite(runner[0].closeObservedAt)) return false;
+    const exited = instances.filter(i => i?.kind === "pi-writer" && i.processTree?.state === "observed" && Number.isFinite(i.closeObservedAt));
+    return exited.length === recorded.length && new Set(exited.map(i => i.processInstanceId)).size === recorded.length &&
+      new Set(recorded.map(w => w?.processInstanceId)).size === recorded.length &&
+      recorded.every(w => w?.kind === "pi-writer" && typeof w.processInstanceId === "string" && exited.some(i => i.processInstanceId === w.processInstanceId && i.closeObservedAt === w.closeObservedAt));
+  };
+  const gateRows = (repo: string, accept = false) => {
+    if (transportFault) throw Error(transportFault);
+    return [...transport.values()].filter(row => !readOnlyRole(row.role)).map(row => {
+      const waiting = { id: row.call, generation: observationEpoch, runId: row.runId, status: "unknown", integration: "pending" };
+      if (!row.admitted || row.role !== "worker" || row.cwd !== repo || !row.runId || !row.dir || !pin) return { row: waiting };
+      const run = { runId: row.runId, asyncDir: row.dir, sessionUuid: sessionUuid(pin.session) };
+      const handback = readObservedRunEvidence(run, readFile, undefined, "worker");
+      const proof = readJsonArtifact(join(row.dir, "process-terminal.json"), readFile);
+      const status = readJsonArtifact(join(row.dir, "status.json"), readFile);
+      if (!handback.result || proof?.version !== 1 || proof.state !== "observed" || proof.runId !== row.runId ||
+          typeof proof.runnerProcessInstanceId !== "string" || !proof.runnerProcessInstanceId || !Number.isFinite(proof.observedAt) ||
+          status?.sessionId !== pin.session || status.toolCallId !== row.call || asRecord(status.processTerminal)?.runnerProcessInstanceId !== proof.runnerProcessInstanceId ||
+          !writerSetClosed(row.dir, row.runId, proof)) return { row: waiting };
+      const witness = createHash("sha256").update(JSON.stringify([row.runId, proof.runnerProcessInstanceId, handback.result])).digest("hex");
+      return { row: { ...waiting, status: "completed", integration: accept || witness === row.witness ? "integrated" : "pending" }, witness };
+    }).sort((a, b) => a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0);
+  };
+  function registerCheck() {
+    const kind = Symbol.for("TypeBox.Kind");
+    api.registerTool!({ name: "xdev_check", exposure: "model-only", defaultActive: false,
+      description: "After integrating and inspecting all Worker handbacks in the sealed repository, acknowledge that integration and run its approved check by ID.",
+      parameters: { [kind]: "Object", type: "object", additionalProperties: false, required: ["checkId"], properties: { checkId: { [kind]: "String", type: "string" } } },
+      execute: async (_id, args, signal, _update, ctx) => {
+        const bound = boundPin(ctx), id = asRecord(args)?.checkId, fence = inputFence;
+        if (!bound || typeof id !== "string" || userStopLatched || wakeRequestClosed() || hasPendingMessages(ctx!)) return toolError("not_enrolled", "No active enrolled root request.");
+        try {
+          const gate = openGate(bound, env.xdevRoot);
+          const rows = gateRows(gate.goal.repo, true);
+          if (rows.some(r => r.row.integration !== "integrated")) throw Error("An outstanding or uncertain writer lacks a completed native handback and process-terminal proof.");
+          const result = await gate.check(id, signal, rows.map(r => r.row));
+          if (pin !== bound || boundPin(ctx) !== bound || fence !== inputFence || signal?.aborted) throw Error("The approved request changed during its check.");
+          for (const { row, witness } of rows) if (witness) saveTransport({ ...transport.get(row.id)!, witness });
+          return { content: [{ type: "text", text: result }], details: { checkId: id } };
+        } catch (error) { return toolError("check_held", String(error)); }
+      } });
+    checkRegistered = true;
+  }
+  let prepareRegistered = false, preparing = false;
+  let previousTools: string[] | undefined;
+  const declarePrepare = (on: boolean) => {
+    if (on && !prepareRegistered) {
+      api.registerTool!({ name: "xdev_prepare", exposure: "model-only", defaultActive: false, parameters: prepareSchema,
+        description: "Resolve this /xdev intake once. For sealed supply criterion, paths, test (existing relative *.test.js/*.spec.mjs etc., npm-test, or cargo-test), and expect. Verify test coverage, all material inputs, permissions and disclosure first. For ordinary supply just route and reason; never narrow the request to fit a gate.",
+        execute: async (_id, args, signal, _update, ctx) => {
+          const i = objective, fence = inputFence;
+          const current = () => i && objective === i && rootSession(ctx) && sessionTranscriptPath(ctx) === i.session && i.request === wakeRequest() &&
+            !pin && !userStopLatched && !wakeRequestClosed() && !compacting && !hasPendingMessages(ctx!) && fence === inputFence && !signal?.aborted;
+          if (!current() || i?.route !== "intake" || preparing) return toolError("not_in_intake", "No current /xdev intake to prepare.");
+          preparing = true;
+          try {
+            if (!statSync(i.session, { throwIfNoEntry: false })?.isFile() || !intakeInputSaved(i, ctx!.sessionManager!.getBranch!()))
+              throw Error("Original /xdev request is not persisted on this branch");
+            verifyWorkspace(i);
+            previousWritersClosed(ctx!);
+            const { ordinary, goal } = intakeDecision(i, asRecord(args) ?? {});
+            if (ordinary) {
+              finishView(i, ordinary);
+              const next: Intake = { ...i, route: "ordinary" };
+              api.appendEntry!(INTAKE_ENTRY, next); objective = next; declarePrepare(false);
+            } else {
+              const next = await enrollGate(goal, { session: i.session, request: i.request }, env.xdevRoot);
+              if (!current()) throw Error("Intake was superseded; no enrollment was mounted");
+              api.appendEntry!(GATE_ENTRY, next); objective = undefined; declarePrepare(false); mountPin(next);
+              // The committed pin, not a secondary checkout write, decides whether enrollment succeeded.
+              try { finishView(i, goal!); } catch (error) { ctx!.ui?.notify(`Sealed, but could not update the readable contract: ${String(error)}`, "warning"); }
+            }
+            return { content: [{ type: "text", text: ordinary ? `Continue ordinary xdev using ${tracker(i.repo, i.objective)}. No sealed gate.` : "Sealed. Integrate the work, then run xdev_check(T1)." }], details: { run: i.run } };
+          } catch (e) { return toolError("intake_held", String(e)); }
+          finally { preparing = false; }
+        } });
+      prepareRegistered = true;
+    }
+    if (on && !previousTools) {
+      previousTools = api.getActiveTools!().filter(n => n !== "xdev_prepare" && n !== "xdev_check");
+      api.setActiveTools!(intakeReads);
+    } else if (!on && previousTools) {
+      api.setActiveTools!(previousTools); previousTools = undefined;
+    }
+  };
+  const commandRoot = (ctx: SupervisorContext, fresh = false) => {
+    if (!rootSession(ctx) || !isIdle(ctx) || hasPendingMessages(ctx) || compacting ||
+        !api.appendEntry || !api.setActiveTools || !api.getActiveTools || !api.registerTool || !ctx.sessionManager?.getBranch ||
+        (!fresh && !statSync(sessionTranscriptPath(ctx), { throwIfNoEntry: false })?.isFile())) throw Error("xdev requires an idle, saved root TUI session.");
+  };
+  const previousWritersClosed = (ctx: SupervisorContext) => {
+    for (const r of restoreProvenance(ctx.sessionManager!.getBranch!()).values()) {
+      if (r.sessionUuid !== sessionUuid(sessionTranscriptPath(ctx)) || readOnlyRole(r.agent)) continue;
+      const proof = r.asyncDir && readJsonArtifact(join(r.asyncDir, "process-terminal.json"), readFile);
+      if (!proof || proof.runId !== r.runId || proof.state !== "observed") throw Error("A previous writer has no native process-terminal proof. Enroll only after it is reconciled.");
+    }
+  };
+  const resumeObjective = (ctx: SupervisorContext) => {
+    if (userStopLatched || wakeRequestClosed() || pendingRecovery) throw Error("This request is interrupted, closed, or already waking.");
+    if (!sendRecovery(undefined, ctx, "Resume the bound xdev objective. Reconcile its tracker and current receipts before acting.", "idle")) throw Error("Could not submit the bound continuation.");
+  };
+  api.registerCommand?.("xdev-enroll", { description: "Arm the next exact human request from an absolute sealed-objective JSON file.", handler: async (args, ctx) => {
+    commandRoot(ctx);
+    enrollment = undefined;
+    if ((objective && !wakeRequestClosed()) || (pin && openGate(pin, env.xdevRoot).state.outcome !== "delivered")) throw Error("A request is already enrolled; enrollment cannot replace its goal.");
+    if (!isAbsolute(args.trim())) throw Error("Use /xdev-enroll <absolute-contract.json>.");
+    const config = asRecord(JSON.parse(readFileSync(args.trim(), "utf8")));
+    if (!config || typeof config.request !== "string" || !config.request.trim()) throw Error("The contract needs the verbatim user request.");
+    previousWritersClosed(ctx);
+    enrollment = { session: sessionTranscriptPath(ctx), config: { v: 1, run: randomUUID(), ...config } };
+    ctx.ui?.notify("Armed for one turn. Submit the verbatim contract request without attachments.", "info");
+  } });
+  api.registerCommand?.("xdev-resume", { description: "Continue the bound objective in its original saved session.", handler: async (args, ctx) => {
+    commandRoot(ctx);
+    const bound = boundPin(ctx);
+    if (args.trim() || (!bound && !objective)) throw Error("No bound xdev request to resume on this branch.");
+    if (bound && openGate(bound, env.xdevRoot).state.outcome === "delivered") { ctx.ui?.notify("Already delivered; nothing was submitted.", "info"); return; }
+    if (!bound && objective) verifyWorkspace(objective);
+    resumeObjective(ctx);
+  } });
+
   /** Wipe the observed-run ledger and open a new request epoch. */
   const clearObservedRuns = () => {
+    objective = undefined;
+    declarePrepare(false);
+    if (pin) mountPin();
     clearChildWakeState();
     observedRuns = new Map();
     provenance = new Map();
@@ -1496,6 +1713,7 @@ export function registerSessionSupervisor(
   const observeStart = (payload: unknown, source: "event" | "request" = "event") => {
     if (payload === null || typeof payload !== "object") return;
     const event = payload as Record<string, unknown>;
+    if (source === "event") privateStart(event);
     const runId =
       typeof event.runId === "string" && event.runId.length > 0
         ? event.runId
@@ -1848,6 +2066,9 @@ export function registerSessionSupervisor(
   const observeChildCall = (raw: unknown) => {
     const call = asRecord(raw), args = asRecord(call?.args);
     if (typeof call?.toolCallId !== "string" || !args) return;
+    if (pin && call.toolName === "subagent" && args.action === undefined && !readOnlyRole(args.agent) && !transport.has(call.toolCallId)) {
+      saveTransport({ call: call.toolCallId, role: typeof args.agent === "string" ? args.agent : "unknown", runId: null, admitted: true });
+    }
     if (call.toolName === "subagent" && args.action === undefined) foregroundLaunchCalls.add(call.toolCallId);
     if (call.toolName === "subagent_supervisor" && args.action === "reply" && typeof args.replyTo === "string") replyCalls.set(call.toolCallId, args.replyTo);
   };
@@ -2503,7 +2724,93 @@ export function registerSessionSupervisor(
     return { ...decision, stop: decision.stop && !replyDue, replyDue, explicitWait };
   };
 
-  const handleBeforeSettle = (event: unknown, ctx: SupervisorContext): SupervisorHandlerResult | void => {
+  type Decision = ReturnType<typeof turnDecision> & { gateHold?: string };
+  const reviewEvidence = (runId: string) => {
+    const row = [...transport.values()].find(r => r.runId === runId && r.role === "oracle-delivery");
+    if (!row?.dir || !pin) return null;
+    const run = { runId, asyncDir: row.dir, sessionUuid: sessionUuid(pin.session) };
+    const status = readJsonArtifact(join(row.dir, "status.json"), readFile);
+    if (status?.runId !== runId || status.sessionId !== pin.session || status.toolCallId !== row.call) return null;
+    const evidence = readObservedRunEvidence(run, readFile, undefined, "oracle-delivery");
+    const live = !evidence.completed &&
+      (status.state === "running" || status.state === "queued") && !unavailableChildWakes.has(runId) &&
+      provenanceBelongsToSession(provenance, runId, pin.session);
+    return { ...evidence, live };
+  };
+  // The native START redacts task, but carries the bridge's exact call ID. The
+  // ID is minted and durably bound to this packet *before* its one submission.
+  const reconcileReview = (_task: string, cwd: string, reviewId: string) => {
+    const row = transport.get(`rpc-spawn-${reviewId}`);
+    return !transportFault && row?.role === "oracle-delivery" && row.cwd === cwd && row.dir ? row.runId : null;
+  };
+  const spawnReview = (task: string, cwd: string, reviewId: string): Promise<string> => new Promise((resolve, reject) => {
+    const bus = api.events;
+    if (!bus?.on || !bus.emit) { reject(Error("Subagent RPC unavailable")); return; }
+    const topic = `${SUBAGENT_RPC_REPLY_PREFIX}${reviewId}`;
+    let dispose: unknown;
+    const cleanup = () => { if (typeof dispose === "function") dispose(); else bus.off?.(topic, receive); };
+    const timer = setTimeout(() => {
+      cleanup();
+      const witnessed = reconcileReview(task, cwd, reviewId);
+      if (witnessed) resolve(witnessed); else reject(Error("Uncertain DELIVERY launch: no native acknowledgement"));
+    }, 10_000);
+    const receive = (raw: unknown) => {
+      const reply = asRecord(raw), details = asRecord(asRecord(reply?.data)?.details);
+      if (reply?.version !== 1 || reply.method !== "spawn" || reply.requestId !== reviewId) return;
+      clearTimeout(timer); cleanup();
+      const witnessed = reconcileReview(task, cwd, reviewId);
+      if (reply.success !== true || details?.mode !== "single" || !witnessed || details.runId !== witnessed || details.asyncId !== witnessed ||
+          details.toolCallId !== `rpc-spawn-${reviewId}` || details.asyncDir !== transport.get(details.toolCallId)?.dir) {
+        reject(Error("Uncertain DELIVERY launch: RPC and native START do not bind the same run"));
+      } else resolve(witnessed);
+    };
+    try {
+      dispose = bus.on(topic, receive);
+      bus.emit(SUBAGENT_RPC_REQUEST_TOPIC, { version: 1, method: "spawn", requestId: reviewId,
+        params: { agent: "oracle-delivery", task, cwd, async: true, context: "fresh", agentScope: "user", agentContract: { version: 1 }, intercomBridge: { mode: "off" } } });
+    } catch (error) { clearTimeout(timer); cleanup(); reject(error); }
+  });
+  // Both hooks gate the same decision *before* retiring wakes. Only enrolled
+  // candidates take the async branch; no gate reads or Promises on Direct.
+  const withGate = (decision: Decision, ctx: SupervisorContext, veto: boolean, finish: (d: Decision) => SupervisorHandlerResult | void) => {
+    const active = boundPin(ctx);
+    if (!active) {
+      if (objective?.route === "intake" && !veto && decision.marker?.status === "done" && !userStopLatched && !wakeRequestClosed())
+        return finish({ ...decision, stop: false, gateHold: "Xdev intake is still open: use xdev_prepare to establish verification before implementation or delivery." });
+      return finish(decision);
+    }
+    const registration = registrationToken, fence = inputFence;
+    const current = () => active === pin && boundPin(ctx) === active && registrationToken === registration && inputFence === fence &&
+      !ctx.signal?.aborted && !userStopLatched && !wakeRequestClosed() && !compacting && !hasPendingMessages(ctx);
+    const candidate = decision.marker?.status === "done" && decision.stop;
+    if (veto || !current() || continuationDisabled || decision.replyDue || decision.explicitWait || decision.repair || (decision.stop && !candidate)) {
+      if (!veto && current() && decision.stop && decision.marker?.status === "blocked") ctx.ui?.notify("xdev paused without delivery. The sealed obligations have not been discharged.", "warning");
+      return finish(candidate ? { ...decision, stop: false } : decision);
+    }
+    const hold = (reason: string) => finish({ ...decision, stop: false, gateHold: `Xdev DELIVERY held: ${reason}. Do not report delivery until the sealed gate settles.` });
+    try {
+      const gate = openGate(active, env.xdevRoot);
+      if (!candidate && !gate.state.review) return finish(decision);
+      // A registered remote check or another witnessed child owns the wake.
+      if (hasScheduledWake(ctx) || [...provenance.values()].some(r => r.agent !== "oracle-delivery" &&
+        !unavailableChildWakes.has(r.runId) && provenanceBelongsToSession(provenance, r.runId, currentSessionId, true))) {
+        return finish({ ...decision, stop: false });
+      }
+      return gate.advance({ spawn: spawnReview, reconcile: async (...args: [string, string, string]) => reconcileReview(...args),
+        evidence: reviewEvidence, writers: () => gateRows(gate.goal.repo).map(r => r.row), current }).then(result => {
+        if (!current()) return;
+        if (result.kind === "hold") return hold(result.reason);
+        if (result.kind === "wait") {
+          if (!result.runId || !reviewEvidence(result.runId)?.live) return hold("The private review has no verified live wake; reconcile its original receipt");
+          return finish({ ...decision, stop: false, explicitWait: true, child: { kind: "subagent", id: result.runId, event: "completion" } });
+        }
+        if (result.kind === "delivered") ctx.ui?.notify(`xdev ${active.run} delivered: the parent check and blind DELIVERY cleared the bound candidate.`, "info");
+        return finish({ ...decision, stop: true });
+      }).catch(error => { if (current()) return hold(String(error)); });
+    } catch (error) { return hold(String(error)); }
+  };
+
+  const handleBeforeSettle = (event: unknown, ctx: SupervisorContext) => {
     const boundary = event as AgentBeforeSettleLike | null;
     if (!isTui(ctx) || boundary === null || typeof boundary !== "object") return;
     ledgerSession = sessionIdentity(ctx) || ledgerSession;
@@ -2524,22 +2831,24 @@ export function registerSessionSupervisor(
       notify(event); // Protocol/host failure, not an ordinary missing marker.
       return;
     }
-    const { marker, stop, repair, replyDue, explicitWait, unverifiedUser } = decision;
-    if (stop || userStopLatched || boundaryVeto) retireScheduledWakes(ctx, stop || userStopLatched);
-    const reminderSent = reconcileAndArm();
-    const attention = () => notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
-    if (boundaryVeto || userStopLatched || continuationDisabled || stop || wakeRequestClosed()) {
-      attention();
-      return;
-    }
-    if (hasQueuedOwnership(boundary) || hasPendingMessages(ctx) || reminderSent || pendingRecovery) return;
-    if (explicitWait) return; // `agent_settled` verifies or recovers the claim.
-    if (!replyDue && !repair && marker?.status !== "continue" && (hasScheduledWake(ctx) || pendingChildWake(ctx))) return;
-    const entry = replyDue ? { type: "custom_message" as const, ...boundWake("child", mintLineageToken(), replyDue) }
-      : { ...(repair ? buildRepairEntry(repair) : buildBridgeEntry(marker)), details: { session: currentSessionId, request: wakeRequest() } };
-    const proposal = proposeContinuation(boundary, entry);
-    if (proposal === null) attention(); // The host cannot carry a runnable draft.
-    else return proposal;
+    queuedGateBoundary = !!pin && (hasQueuedOwnership(boundary) || hasPendingMessages(ctx));
+    return withGate(decision, ctx, boundaryVeto || queuedGateBoundary || !!pendingRecovery, ({ marker, stop, repair, replyDue, explicitWait, unverifiedUser, gateHold }) => {
+      if (stop || userStopLatched || boundaryVeto) retireScheduledWakes(ctx, stop || userStopLatched);
+      const reminderSent = reconcileAndArm();
+      const attention = () => notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
+      if (boundaryVeto || userStopLatched || continuationDisabled || stop || wakeRequestClosed()) {
+        attention();
+        return;
+      }
+      if (hasQueuedOwnership(boundary) || hasPendingMessages(ctx) || reminderSent || pendingRecovery) return;
+      if (explicitWait) return; // `agent_settled` verifies or recovers the claim.
+      if (!gateHold && !replyDue && !repair && marker?.status !== "continue" && (hasScheduledWake(ctx) || pendingChildWake(ctx))) return;
+      const entry = replyDue ? { type: "custom_message" as const, ...boundWake("child", mintLineageToken(), replyDue) }
+        : { ...(repair ? buildRepairEntry(repair) : buildBridgeEntry(marker)), ...(gateHold ? { content: gateHold } : {}), details: { session: currentSessionId, request: wakeRequest() } };
+      const proposal = proposeContinuation(boundary, entry);
+      if (proposal === null) attention(); // The host cannot carry a runnable draft.
+      else { gateDraft = !!gateHold && !!proposal; return proposal; }
+    });
   };
 
   /**
@@ -2621,6 +2930,10 @@ export function registerSessionSupervisor(
   // reason. Returning `undefined` from `input` is required - Pi swallows the
   // user's prompt on `{action:"handled"}`.
   const handleSessionStart = (event: unknown, ctx: SupervisorContext) => {
+    enrollment = undefined;
+    objective = undefined;
+    if (pin) mountPin();
+    inputFence++;
     boundaryVeto = false;
     // R9-3: a session_start opens a new session/verification epoch, so the
     // notification dedup must NOT carry over from the session that just ended.
@@ -2660,6 +2973,42 @@ export function registerSessionSupervisor(
     // scope and must inherit nothing.
     const reason = (event as { reason?: unknown } | null)?.reason;
     const continuesSameSession = reason === "reload" || reason === "resume";
+    // Unlike general wake trust, an explicitly sealed objective is durable
+    // across processes. Admit only its exact branch's last generation. Never
+    // restamp old child provenance, a fork, a replacement, or a bare session ID.
+    let gateBranch: unknown[] = [];
+    if (rootSession(ctx) && (continuesSameSession || reason === "startup") && ctx.sessionManager?.getBranch) {
+      try { gateBranch = ctx.sessionManager.getBranch(); } catch { /* No branch, no transferable pin. */ }
+    }
+    const lastEntry = (type: string) => asRecord(asRecord(gateBranch.findLast(raw => {
+      const e = asRecord(raw); return e?.type === "custom" && e.customType === type;
+    }))?.data);
+    const p = lastEntry(GATE_ENTRY), i = lastEntry(INTAKE_ENTRY), scope = lastEntry(REQUEST_GENERATION_CUSTOM_TYPE);
+    const request = typeof scope?.lineage === "string" && Number.isSafeInteger(scope.generation) ? `${scope.lineage}:${scope.generation}` : null;
+    const restoredPin = p && p.session === currentSessionId && typeof p.run === "string" && typeof p.goalHash === "string" && typeof p.policyHash === "string" &&
+      request && p.request === request ? p as GatePin : undefined;
+    const restoredObjective = !restoredPin && isIntake(i) && i.session === currentSessionId && i.request === request && intakeInputSaved(i, gateBranch) ? i : undefined;
+    if (restoredPin || restoredObjective) {
+      lineageToken = scope!.lineage as string;
+      observationEpoch = scope!.generation as number;
+      if (restoredPin) mountPin(restoredPin);
+      objective = restoredObjective; declarePrepare(objective?.route === "intake");
+      ledgerSession = currentSessionId;
+      for (const raw of gateBranch) {
+        const e = asRecord(raw), row = asRecord(e?.data);
+        if (e?.type !== "custom" || !row) continue;
+        if (row.session === currentSessionId && row.request === wakeRequest()) {
+          if (e.customType === INTERRUPTED_REQUEST) userStopLatched = true;
+          if (e.customType === CLOSED_REQUEST) closedWakeRequest = wakeRequest();
+        }
+        if (!restoredPin || e.customType !== GATE_TRANSPORT || row.run !== restoredPin.run) continue;
+        if (typeof row.fault === "string" && row.fault) transportFault = row.fault;
+        if (typeof row.call !== "string" || typeof row.role !== "string" || (row.runId !== null && typeof row.runId !== "string")) transportFault = "invalid native launch journal";
+        else transport.set(row.call, row as Transport);
+      }
+      try { if (restoredPin) openGate(restoredPin, env.xdevRoot); else verifyWorkspace(restoredObjective!); }
+      catch (error) { ctx.ui?.notify(`Xdev integrity hold: ${String(error)}`, "error"); }
+    }
 
     // R6-6/AC-P-2: a same-session reload must NOT re-stamp restored records into
     // a fresh epoch. `clearObservedRuns()` would advance the counter past them, so
@@ -2667,7 +3016,7 @@ export function registerSessionSupervisor(
     // compensated by re-stamping them, which conversely revived records a REQUEST
     // REPLACEMENT had already rejected. Neither is correct. Instead a continuing
     // session keeps its epoch and its records; anything else starts fresh.
-    if (continuesSameSession) {
+    if (continuesSameSession || restoredPin || restoredObjective) {
       observedRuns = new Map();
       provenance = new Map();
       currentOwnerRuns = new Set<string>();
@@ -2721,7 +3070,7 @@ export function registerSessionSupervisor(
         // yields the explicit `LEGACY_NO_LINEAGE_SENTINEL`, which is NOT a live
         // token and is never adopted below; no legacy record is admissible on
         // that path.
-        const current = currentLineageGeneration(entries, currentRuntimeInstanceId());
+        const current = (restoredPin || restoredObjective) && scope?.domain !== currentRuntimeInstanceId() ? null : currentLineageGeneration(entries, currentRuntimeInstanceId());
         const latestGeneration = current?.generation ?? null;
         if (current !== null && current.lineage !== LEGACY_NO_LINEAGE_SENTINEL) {
           lineageToken = current.lineage;
@@ -2781,6 +3130,7 @@ export function registerSessionSupervisor(
       }
     }
 
+    if (restoredPin || restoredObjective) { ledgerSession = currentSessionId; return; } // Reopen is passive.
     const messages = projectedFromView(ctx);
     const last = lastProjectedMessage(messages, true);
     let decision: ReturnType<typeof turnDecision> | undefined;
@@ -2810,6 +3160,7 @@ export function registerSessionSupervisor(
     }
   };
   const handleSessionTree = () => {
+    enrollment = undefined;
     forgetInputs();
     retireScheduledWakes();
     boundaryVeto = false;
@@ -2830,6 +3181,10 @@ export function registerSessionSupervisor(
    * is correct - there is no longer a user-visible session to stall.
    */
   const handleSessionShutdown = () => {
+    enrollment = undefined;
+    objective = undefined;
+    if (pin) mountPin();
+    inputFence++;
     cancelWaitVerification();
     forgetInputs();
     userStopLatched = false;
@@ -2851,9 +3206,39 @@ export function registerSessionSupervisor(
     tasks = new Map();
   };
 
-  const observeInput = (raw: unknown): SupervisorHandlerResult | void => {
+  // Native extension commands run before input and have no invoker identity. Keep /xdev
+  // in the source-bearing input path, with an identity token carried to the delivered turn.
+  const observeInput = (raw: unknown, ctx: SupervisorContext): SupervisorHandlerResult | void => {
     const event = asRecord(raw);
-    if (event?.source !== "extension") notified = false;
+    if (typeof event?.text === "string" && /^\/xdev(?:\s|$)/.test(event.text)) {
+      try {
+        if (event.source !== "interactive" || event.streamingBehavior || (event.images !== undefined && !(Array.isArray(event.images) && !event.images.length))) throw Error("Use /xdev from an idle root TUI, without attachments.");
+        commandRoot(ctx, true);
+        const words = event.text.slice(6);
+        if (!words.trim() || words.includes("\0")) throw Error("Use /xdev <original request>.");
+        if (submitted || preparing || enrollment) throw Error("Another enrollment is pending; nothing was submitted.");
+        const { repo, route } = projectRoot(ctx.cwd), bound = boundPin(ctx), gate = bound && openGate(bound, env.xdevRoot);
+        if (gate || objective) {
+          const active = gate ? { repo: gate.goal.repo, objective: gate.goal.request } : objective!;
+          const closed = gate ? gate.state.outcome === "delivered" : wakeRequestClosed();
+          if (active.repo === repo && active.objective === words) {
+            if (closed) ctx.ui?.notify("Already closed; nothing was submitted.", "info");
+            else { if (!gate) verifyWorkspace(objective!); resumeObjective(ctx); }
+            return { action: "handled" };
+          }
+          if (!closed) throw Error("A different xdev objective is active; its goal and workspace were left unchanged.");
+        }
+        workspaceVacant(repo, words);
+        previousWritersClosed(ctx);
+        const images: unknown[] = [];
+        submitted = { text: event.text, objective: words, repo, route, session: sessionTranscriptPath(ctx), images };
+        inputSources.set(images, "human");
+        inputFence++; notified = false;
+        // Keep the slash prefix so a request starting with /skill: or another template stays literal.
+        return { action: "transform", text: event.text, images };
+      } catch (error) { ctx.ui?.notify(String(error), "error"); return { action: "handled" }; }
+    }
+    if (event?.source !== "extension") { notified = false; inputFence++; submitted = undefined; }
     if (typeof event?.text !== "string" || event.streamingBehavior || (event.images !== undefined && !Array.isArray(event.images))) return;
     const source = event.source === "extension" ? "extension"
       : event.source === "interactive" || event.source === "rpc" ? "human" : undefined;
@@ -2862,14 +3247,25 @@ export function registerSessionSupervisor(
     // the token, never an extra image, a hidden string, or a change to a command.
     const images = [...(event.images ?? [])];
     inputSources.set(images, source);
+    if (event.source === "interactive" && enrollment && event.text === enrollment.config.request && !images.length) armTokens.set(images, enrollment);
     return { action: "transform", text: event.text, images };
   };
 
-  const handleBeforeAgentStart = (raw: unknown) => {
+  const handleBeforeAgentStart = (raw: unknown, ctx: SupervisorContext) => {
     const event = asRecord(raw);
     const images = event?.messageType === "user" ? event.images : undefined;
+    startingArm = Array.isArray(images) ? armTokens.get(images) : undefined;
     startingInput = Array.isArray(images) ? inputSources.get(images) : undefined;
+    startingSlash = submitted && images === submitted.images && event?.prompt === submitted.text && submitted.session === sessionTranscriptPath(ctx) ? submitted : undefined;
+    if (event?.messageType === "user" && startingInput !== "extension") declarePrepare(startingSlash?.route === "intake");
     if (Array.isArray(images)) inputSources.delete(images);
+    if (event?.messageType === "user" && startingInput !== "extension" && (enrollment || checkRegistered)) {
+      // Pi freezes the provider-visible declaration in _prepareRun, before the
+      // delivered message. Stage the schema only; execute still needs the pin
+      // created after the delivered, verbatim text is witnessed and sealed.
+      declareCheck(!!startingArm && startingArm === enrollment && enrollment.session === sessionTranscriptPath(ctx) &&
+        rootSession(ctx) && event.prompt === startingArm.config.request);
+    }
     // A stale bound wake may start an idle run. Its validation at message_start
     // must precede any change to the replacement request's selection or watchdog.
     if (event?.messageType === "custom") {
@@ -2885,6 +3281,8 @@ export function registerSessionSupervisor(
   };
 
   const handleMessageStart = (event: unknown, ctx: SupervisorContext) => {
+    queuedGateBoundary = false;
+    gateDraft = false;
     const message = (event as { message?: { role?: unknown } } | null)?.message;
     if (observeTaskWake(message)) return;
     if (message?.role === "toolResult") noteChildActivity();
@@ -2897,6 +3295,8 @@ export function registerSessionSupervisor(
     noteSession(ctx);
     ledgerSession = sessionIdentity(ctx) || ledgerSession;
     const source = startingInput;
+    const arm = enrollment, slash = submitted;
+    if (source !== "extension") { enrollment = undefined; submitted = undefined; }
     startingInput = undefined;
     // A bare user message from Pi's streaming queues has no source token. It can
     // replace the objective but cannot claim old authority or undo an interruption.
@@ -2909,6 +3309,31 @@ export function registerSessionSupervisor(
     notified = false;
     resetReminderTurn();
     cancelWaitVerification();
+    if (slash && source !== "extension") {
+      try {
+        if (source !== "human" || slash !== startingSlash || slash.session !== currentSessionId || !rootSession(ctx) ||
+            deliveredUserText({ type: "message", message }) !== slash.text) throw Error("Original interactive /xdev input did not match the delivered request");
+        const i: Intake = { repo: slash.repo, session: slash.session, request: wakeRequest(), objective: slash.objective, run: randomUUID(), route: slash.route };
+        createWorkspace(i); api.appendEntry!(INTAKE_ENTRY, i); objective = i; declarePrepare(i.route === "intake");
+        const label = i.route === "ordinary" ? "Ordinary xdev (no Git worktree; sealed delivery unavailable)" : "xdev intake";
+        ctx.ui?.notify(`${label}: ${tracker(i.repo, i.objective)}`, "info");
+      } catch (error) { declarePrepare(false); ctx.ui?.notify(`Xdev intake held: ${String(error)}`, "error"); ctx.abort?.(); }
+      startingSlash = undefined;
+      return;
+    }
+    if (!arm || source === "extension") return;
+    const session = sessionTranscriptPath(ctx), request = wakeRequest(), fence = inputFence;
+    if (source !== "human" || arm !== startingArm || arm.session !== session || !rootSession(ctx) || deliveredUserText({ type: "message", message }) !== arm.config.request) {
+      declareCheck(false);
+      ctx.ui?.notify("Enrollment canceled: the next delivered human request must match the verbatim contract exactly.", "error");
+      ctx.abort?.();
+      return;
+    }
+    return enrollGate(arm.config, { session, request }, env.xdevRoot).then(result => {
+      if (fence !== inputFence || session !== currentSessionId || wakeRequest() !== request || ctx.signal?.aborted || userStopLatched) throw Error("Enrollment was superseded.");
+      api.appendEntry!(GATE_ENTRY, result);
+      mountPin(result);
+    }).catch(error => { declareCheck(!!pin); ctx.ui?.notify(`Enrollment failed: ${String(error)}`, "error"); ctx.abort?.(); });
   };
 
   const handleSettled = (event: unknown, ctx: SupervisorContext) => {
@@ -2936,29 +3361,32 @@ export function registerSessionSupervisor(
       notify(event);
       return;
     }
-    const { marker, stop, repair, replyDue, explicitWait, child, unverifiedUser } = decision;
     const veto = boundaryVeto || aborted || userStopLatched || modelTurnState(messages) !== "completed";
-    // Pi is idle by now. Retire this turn's bookings before the pump can submit a due check.
-    if (stop || veto) retireScheduledWakes(ctx, stop || aborted || userStopLatched);
-    const reminderSent = reconcileAndArm();
-    boundaryVeto = false;
-    if (veto || stop || continuationDisabled || wakeRequestClosed()) {
-      cancelWaitVerification();
-    } else {
-      if (pendingRecovery) return;
-      if (hasPendingMessages(ctx) || reminderSent) { cancelWaitVerification(); return; }
-      const mayPark = !replyDue && !repair && marker?.status !== "continue";
-      if (mayPark && hasScheduledWake(ctx)) { cancelWaitVerification(); return; }
-      const proof = explicitWait ? child : mayPark ? pendingChildWake(ctx) : null;
-      if (proof || explicitWait) {
-        verifyWait(event, ctx, proof, provenance);
-        return;
+    if (queuedGateBoundary && !veto) return; // Pi may already be draining the replacement; its delivery owns this boundary.
+    return withGate(decision, ctx, veto || !!pendingRecovery, ({ marker, stop, repair, replyDue, explicitWait, child, unverifiedUser, gateHold }) => {
+      // Pi is idle by now. Retire this turn's bookings before the pump can submit a due check.
+      if (stop || veto) retireScheduledWakes(ctx, stop || aborted || userStopLatched);
+      const reminderSent = reconcileAndArm();
+      boundaryVeto = false;
+      if (veto || stop || continuationDisabled || wakeRequestClosed()) {
+        cancelWaitVerification();
+      } else {
+        if (pendingRecovery) return;
+        if (hasPendingMessages(ctx) || reminderSent) { cancelWaitVerification(); return; }
+        const mayPark = !gateHold && !replyDue && !repair && marker?.status !== "continue";
+        if (mayPark && hasScheduledWake(ctx)) { cancelWaitVerification(); return; }
+        const proof = explicitWait ? child : mayPark ? pendingChildWake(ctx) : null;
+        if (proof || explicitWait) {
+          verifyWait(event, ctx, proof, provenance);
+          return;
+        }
+        cancelWaitVerification();
+        if (gateHold && gateDraft) return;
+        if (replyDue ? sendRecovery(event, ctx, replyDue)
+          : maybeNudgeIdleContinue(event, ctx, gateHold ?? (repair ? buildRepairEntry(repair).content : IDLE_CONTINUE_PROMPT))) return;
       }
-      cancelWaitVerification();
-      if (replyDue ? sendRecovery(event, ctx, replyDue)
-        : maybeNudgeIdleContinue(event, ctx, repair ? buildRepairEntry(repair).content : IDLE_CONTINUE_PROMPT)) return;
-    }
-    notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
+      notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
+    });
   };
 
   // Subscribe to the two observed-run topics ONCE. Doing it before the handler
@@ -3017,7 +3445,28 @@ export function registerSessionSupervisor(
     return undefined;
   };
 
-  api.on("context", filterDeliveries);
+  api.on("tool_call", raw => {
+    if (objective?.route === "intake" && !pin && !intakeReads.includes(String(asRecord(raw)?.toolName)))
+      return { block: true, reason: "Parent-only /xdev intake: inspect with read, ls, find or grep, then select a route with xdev_prepare before edits, shell commands or child launches." };
+  });
+  api.on("context", (event, ctx) => {
+    const filtered = filterDeliveries(event);
+    const bound = boundPin(ctx);
+    if (!bound && !objective) return filtered;
+    const source = filtered?.messages ?? asRecord(event)?.messages;
+    if (!Array.isArray(source)) return filtered;
+    let content: string;
+    try {
+      if (bound) content = openGate(bound, env.xdevRoot).projection();
+      else { verifyWorkspace(objective!); content = intakePrompt(objective!); }
+    }
+    catch (error) { content = `Xdev integrity hold: ${String(error)}. Do not mutate or deliver on this basis.`; }
+    // Per-model-call suffix only. The verbatim goal survives compaction without
+    // polluting Direct, becoming a new user request, or growing the journal.
+    const messages = source.filter(m => !(m?.role === "custom" && m.customType === GATE_SUFFIX));
+    messages.push({ role: "custom", customType: GATE_SUFFIX, content, display: false, timestamp: now() });
+    return { messages };
+  });
   api.on("session_start", handleSessionStart);
   api.on("session_tree", handleSessionTree);
   api.on("session_shutdown", handleSessionShutdown);

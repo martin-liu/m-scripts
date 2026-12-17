@@ -236,6 +236,10 @@ export interface SupervisorContext {
   mode: "tui" | "rpc" | "json" | "print";
   /** Read-only session view, used to read the final projected message. */
   sessionManager?: ReadonlySessionView;
+  cwd?: string;
+  signal?: AbortSignal;
+  abort?: () => void;
+  ui?: { notify: (message: string, type?: "info" | "warning" | "error") => void };
   /** Host idle check; absent in minimal test contexts, so always optional. */
   isIdle?: () => boolean;
   /** Queued steering/follow-up work already owns the next turn. */
@@ -268,7 +272,9 @@ export interface SupervisorHandlerResult {
   entries?: unknown[];
   continue?: boolean;
   messages?: unknown[];
-  action?: "transform";
+  action?: "transform" | "handled";
+  block?: boolean;
+  reason?: string;
   text?: string;
   images?: unknown[];
 }
@@ -290,16 +296,15 @@ export interface SupervisorApi {
    */
   exec?: (command: string, args: string[]) => unknown;
   /**
-   * Optional event bus, used ONLY to ask a wake-path owner whether it still owns
-   * pending work. Never used to launch, resume, or cancel anything.
+   * Optional pi-subagents event bus. Ordinary WAIT is read-only; only the
+   * sealed gate may issue the private, pre-bound DELIVERY launch.
    */
   events?: SupervisorEventBus;
   /**
    * Persist a hidden extension entry into the session (NOT sent to the LLM).
    *
-   * Used solely to record OBSERVED-RUN PROVENANCE across a reload. Optional: a
-   * host without it keeps provenance in memory only, which can make a reloaded
-   * WAIT unverified - never silently verified.
+   * Records observed provenance, request fences and enrolled xdev transport.
+   * A host without this surface cannot enroll; ordinary corroboration stays transient.
    */
   appendEntry?: (customType: string, data?: unknown) => void;
   /** Ordinary reminders can deliver a plain user message into this session. */
@@ -312,6 +317,9 @@ export interface SupervisorApi {
    * the scheduler stays inert (the safe degradation for a minimal host).
    */
   registerTool?: ToolRegistrationApi["registerTool"];
+  registerCommand?: (name: string, command: { description: string; handler: (args: string, ctx: SupervisorContext) => Promise<void> }) => void;
+  getActiveTools?: () => string[];
+  setActiveTools?: (names: string[]) => void;
 }
 
 
@@ -342,7 +350,8 @@ export interface ToolRegistrationApi {
     name: string;
     description?: string;
     parameters?: unknown;
-    exposure?: "direct";
+    exposure?: "direct" | "model-only";
+    defaultActive?: boolean;
     annotations?: {
       readOnlyHint?: boolean;
       destructiveHint?: boolean;
@@ -357,7 +366,9 @@ export interface ToolRegistrationApi {
       // to the tool. `toolCallId` is accepted first and ignored.
       toolCallId: unknown,
       args: unknown,
-      ctx?: unknown,
+      signal?: AbortSignal,
+      onUpdate?: unknown,
+      ctx?: SupervisorContext,
     ) =>
       | { content: { type: "text"; text: string }[]; details: Record<string, unknown>; isError?: true }
       | Promise<{ content: { type: "text"; text: string }[]; details: Record<string, unknown>; isError?: true }>;

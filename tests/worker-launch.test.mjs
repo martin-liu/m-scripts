@@ -13,6 +13,18 @@ const call = (input, toolName = "subagent", parentToolCallId) => handle({
   type: "tool_call", toolName, toolCallId: "test-call", input, parentToolCallId,
 });
 const roles = ["worker", "oracle", "planner"];
+
+test("private DELIVERY is not a model launch, workflow step, steering or retained resume target", () => {
+  for (const tool of ["subagent", "subagent_launch"]) assert.equal(call({agent:"oracle-delivery",task:"payload"},tool)?.block,true);
+  assert.equal(call({chain:[{parallel:[{agent:"oracle-delivery",task:"payload"}]}]})?.block,true);
+  assert.equal(call({agent:"worker",task:"payload",options:{extensionBindings:{"pi.xdev/1":{run:"made-up"}}}})?.block,true);
+  const ctx = {sessionManager:{getBranch:()=>[{type:"custom",customType:"pi:xdev:transport:v1",data:{role:"oracle-delivery",runId:"private-abcdef",call:"rpc-spawn-bound"}}]}};
+  for (const target of [{id:"private-abcdef"},{options:{id:"private-ab"}},{dir:"/native/private-abcdef"},{id:"rpc-spawn-bound"}]) {
+    for (const action of ["steer","follow_up","resume","append"]) assert.equal(handle({toolName:"subagent",input:{action,...target,message:"later opinion"}},ctx)?.block,true);
+  }
+  assert.equal(handle({toolName:"subagent_launch",input:{resume:"private-ab",task:"opinion"}},ctx)?.block,true);
+  assert.equal(handle({toolName:"subagent",input:{action:"status",id:"private-abcdef"}},ctx),undefined);
+});
 const builtinAliases = { developer: "worker", coder: "worker", implementer: "worker", develop: "worker", advisor: "oracle" };
 const canonical = { context: "fresh", agentScope: "user", agentContract: { version: 1 } };
 

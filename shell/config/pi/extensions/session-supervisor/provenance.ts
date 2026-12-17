@@ -35,7 +35,7 @@ export interface ObservedRunEvidence {
 }
 
 /** Read only the final JSONL record: searching backward could accept a superseded ask. */
-function terminalReply(tail: string | null, runId: string): string | null {
+function terminalReply(tail: string | null, runId: string, role: string): string | null {
   if (!tail?.endsWith("\n")) return null;
   const end = tail.length - 1;
   const start = tail.lastIndexOf("\n", end - 1) + 1;
@@ -46,7 +46,7 @@ function terminalReply(tail: string | null, runId: string): string | null {
   if (Buffer.byteLength(line, "utf8") > MAX_RESULT_ARTIFACT_BYTES) return null;
   try {
     const row = JSON.parse(line);
-    if (row?.version !== 1 || row.source !== "async" || row.runId !== runId || row.agent !== "oracle" || row.childIndex !== 0 ||
+    if (row?.version !== 1 || row.source !== "async" || row.runId !== runId || row.agent !== role || row.childIndex !== 0 ||
         row.recordType !== "message" || row.sourceEventType !== "message_end" || row.role !== "assistant") return null;
     const msg = row.message;
     if (msg?.role !== "assistant" || msg.stopReason !== "stop" || msg.errorMessage || !Array.isArray(msg.content)) return null;
@@ -61,6 +61,7 @@ export function readObservedRunEvidence(
   { asyncDir, runId, sessionUuid: parentUuid }: Pick<ObservedRun, "asyncDir" | "runId" | "sessionUuid">,
   readFile: ReadFile = defaultReadFile,
   readTail: ReadFile = (path) => readTranscriptTail(path, MAX_RESULT_ARTIFACT_BYTES + 2),
+  role: "oracle" | "oracle-delivery" | "worker" = "oracle",
 ): ObservedRunEvidence {
   const empty: ObservedRunEvidence = { asyncDir, resultPath: null, result: null, completed: false };
   if (!asyncDir || !runId || !parentUuid) return empty;
@@ -70,11 +71,11 @@ export function readObservedRunEvidence(
 
   const step = status.mode === "single" && Array.isArray(status.steps) && status.steps.length === 1
     ? asRecord(status.steps[0]) : undefined;
-  if (step?.agent !== "oracle" || step.status !== "complete" || step.transcriptError || !isAbsolutePath(step.transcriptPath)) {
+  if (step?.agent !== role || step.status !== "complete" || step.transcriptError || !isAbsolutePath(step.transcriptPath)) {
     return { ...empty, completed: true };
   }
   const resultPath = step.transcriptPath;
-  return { asyncDir, completed: true, resultPath, result: terminalReply(readTail(resultPath), runId) };
+  return { asyncDir, completed: true, resultPath, result: terminalReply(readTail(resultPath), runId, role) };
 }
 
 

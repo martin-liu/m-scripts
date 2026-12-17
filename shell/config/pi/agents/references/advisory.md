@@ -1,4 +1,4 @@
-## ORACLE_ASSIGNMENT v2
+## ORACLE_ASSIGNMENT
 
 Every advisory dispatch supplies this typed core; arrays are required, empty when inapplicable.
 References contain readable exact material or durable path/hash identities, never summaries
@@ -11,7 +11,6 @@ For development work, use `basis.intendedOutcome` for the finish line: `working:
 
 ```json
 {
-  "version": 2,
   "lane": "Planning",
   "identity": {
     "objectiveId": "<objective>", "goalRevision": 1, "subjectId": "<unit/dependency>",
@@ -68,7 +67,7 @@ and basis. `cheapChecks` and `evidenceRefs` are nonempty arrays of results/refer
 for checks an evidence-backed explanation of why none can discriminate. Use exactly these fields:
 
 ```pi-planning-handoff
-{"version":1,"outcome":"PLANNER_NEEDED","dependencyId":"<assigned subjectId>","assignmentRef":"<exact originating assignment>","decision":"<unresolved question and what further reasoning could settle>","consequence":"<cost of choosing wrongly>","cheapChecks":["<check and result or exclusion>"],"evidenceRefs":["<bound source>"]}
+{"outcome":"PLANNER_NEEDED","dependencyId":"<assigned subjectId>","assignmentRef":"<exact originating assignment>","decision":"<unresolved question and what further reasoning could settle>","consequence":"<cost of choosing wrongly>","cheapChecks":["<check and result or exclusion>"],"evidenceRefs":["<bound source>"]}
 ```
 
 This is neither a selected plan nor an action to launch an agent. It cannot accompany any
@@ -87,7 +86,7 @@ not a plan that depends on routine intermediate consultations.
 
 ```json
 {
-  "version": 2, "dependencyId": "<assigned subjectId>",
+  "dependencyId": "<assigned subjectId>",
   "authorDecisionItems": [{
     "id": "D1", "owner": "parent", "state": "unresolved",
     "decision": "<outcome interpretation and premise judgment>",
@@ -113,10 +112,8 @@ course and rejected courses with bases where supported. State settled instead us
 `rationale: {"basis": "<settled evidence>", "boundedAction": "<action>"}`.
 Every rationale and selectedOption is substantive; “None” without basis is invalid.
 Actions use execute/discover/validate for Planning. In new Pi records use `owner: "parent"`:
-only the orchestrator dispatches, normally to `worker` for a bounded action. Preserve the other
-existing v2 owner token (OpenCode's bounded execution role name) in historical records;
-on Pi it maps to `worker`, not a literal launch target. OpenCode may still emit either v2
-owner. Ownership is proposed, not delegation or authorization. All arrays remain present; each action has nonempty instruction
+only the orchestrator dispatches, normally to `worker` for a bounded action. Preserve OpenCode's bounded execution role name in historical records;
+on Pi it maps to `worker`, not a literal launch target. OpenCode may emit either owner. Ownership is proposed, not delegation or authorization. All arrays remain present; each action has nonempty instruction
 and predicate and resolves every cited ID, including at least one decision. No nested
 brief, stage, quality scoreboard or verdict. Review reuses these decisions/actions under
 its own legality rules; Input and Closure do not inherit this envelope.
@@ -131,7 +128,7 @@ represents the three ownership classes; access and fact share one class.
 
 ```json
 {
-  "version": 1, "dependencyId": "<assigned ID>", "outcome": "USER_INPUT_REQUIRED",
+  "dependencyId": "<assigned ID>", "outcome": "USER_INPUT_REQUIRED",
   "kind": "authorization", "dependency": "<exact required missing grant>",
   "question": "<one necessary concise question>",
   "whyAgentCannotResolve": "<why no authorized alternative or compliant substitute suffices>"

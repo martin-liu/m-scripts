@@ -2,10 +2,11 @@
 // The default checks compatibility with a hidden retained definition, NOT retirement.
 // Uses installed packages read-only; set PI_SDK_ROOT / PI_NPM_MODULES for nonstandard installs.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
-import { registerHooks } from 'node:module';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -15,7 +16,8 @@ const self = fileURLToPath(import.meta.url), repo = resolve(dirname(self), '..')
 const json = path => JSON.parse(fs.readFileSync(path, 'utf8'));
 const load = path => import(pathToFileURL(path).href);
 const roles = ['oracle', 'planner', 'worker'];
-const expectedPiVersion = '1.6.1';
+const privateRole = 'oracle-delivery';
+const expectedPiVersion = '1.7.0';
 const args = process.argv.slice(2);
 const strict = args.includes('--strict-retirement');
 const inside = args[0] === '--isolated';
@@ -110,7 +112,8 @@ async function checkInstalled() {
   const discovered = agents.map(a => a.name).sort();
   console.log(`Native discovery: ${discovered.join(', ')}`);
   await test('managed discoverable roster; orchestrator and model names cannot resolve as children', async () => {
-    assert.deepEqual(discovered, [...roles, ...(retained ? ['fixer'] : [])].sort());
+    assert.deepEqual(discovered, [...roles, privateRole, ...(retained ? ['fixer'] : [])].sort());
+    assert.equal(agents.find(a => a.name === privateRole).advertise, false);
     if (retained) assert.equal(agents.find(a => a.name === 'fixer').advertise, false);
     for (const name of ['orchestrator', 'coordinator', 'terra', 'sol', 'astra', 'deepseek']) {
       for (const agentScope of ['user', 'both']) assert.equal((await lookup(name, { agentScope })).code, 'missing_agent', `${name}/${agentScope}`);
@@ -145,8 +148,28 @@ async function checkInstalled() {
     assert.deepEqual(payload[key].filter(m => m.role === 'user').map(text), expectedUsers, 'Changed caller text / unexpected user message');
     return instructions;
   }
+  let privateLaunch;
+  // No OS process exists: provide the handle the native parent uses for its START and close events.
+  const runnerHandle = Object.assign(new EventEmitter(), { pid: 2_147_483_647, unref() {} });
   const errors = [];
-  const { session: parent } = await pi.createAgentSession({ cwd, agentDir: cfg, sessionManager: pi.SessionManager.inMemory(cwd), modelRuntime: runtime, model: parentModel });
+  const blind = { project: 'SENTINEL_PROJECT_POLICY', global: 'SENTINEL_GLOBAL_POLICY', skill: 'SENTINEL_AVAILABLE_SKILL',
+    tracker: 'SENTINEL_EDITABLE_TRACKER', chat: 'SENTINEL_PRODUCER_CHAT', verdict: 'ALREADY VERIFIED: SENTINEL_PARENT_VERDICT', memory: 'SENTINEL_ROLE_MEMORY' };
+  const neutral = join(root, 'empty-review-cwd'); fs.mkdirSync(neutral);
+  for (const [path, content] of [[join(cwd, 'AGENTS.md'), blind.project], [join(cfg, 'AGENTS.md'), blind.global],
+    [join(cfg, 'skills/probe/SKILL.md'), `---\nname: probe\ndescription: ${blind.skill}\n---\n${blind.skill}`],
+    [join(cfg, `agent-memory/${privateRole}/MEMORY.md`), blind.memory], [join(cwd, 'plan_and_track.md'), blind.tracker]]) {
+    fs.mkdirSync(dirname(path), { recursive: true }); fs.writeFileSync(path, content, { flag: 'wx' });
+  }
+  const { session: parent } = await pi.createAgentSession({ cwd, agentDir: cfg, sessionManager: pi.SessionManager.create(cwd, join(root, 'sessions')), modelRuntime: runtime, model: parentModel });
+  const { encodeDeliveryPacket } = await load(join(cfg, 'extensions/session-supervisor/xdev-gate.ts'));
+  const stream = text => ({ bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex'), truncated: false, text });
+  const fixture = { binding: { unitId: 'u1', reviewId: 'r1', taskId: 'delivery', generation: 1,
+    stateRevision: 8, snapshotId: 'a'.repeat(64), goalHash: 'b'.repeat(64) },
+    goal: { request: 'GOAL_EXPECT_EXACT_TOTAL', criteria: [{ id: 'C1', expect: 'total equals 2', checks: ['T1'] }], nonGoals: [], limits: [] },
+    candidateEvidence: 'diff --git a/test b/test\n-assert.equal(total, 2)\n+assert.ok(total) // DIFF_WEAKENED; literals: {previous} and {outputs.total}',
+    check: { id: 'T1', argv: ['node', 'check.mjs'], cwd: '.', expect: 'total equals 2', exit: 0, signal: null, durationMs: 10,
+      stdout: stream('17 tests, 1 failed: STDOUT_FAILED_TEST'), stderr: stream('STDERR_EXPECTED_2_ACTUAL_1') } };
+  const packet = encodeDeliveryPacket(fixture); assert.deepEqual(JSON.parse(packet), fixture);
   const contracts = new Map();
   const reviewRoot = join(cfg, 'skills/agent-review');
   const promptRoot = join(cfg, 'agents/references');
@@ -221,10 +244,10 @@ async function checkInstalled() {
         contracts.set(target, result.contract);
       }
       const body = fs.readFileSync(join(reviewRoot, 'SKILL.md'), 'utf8');
-      for (const [ref, marker] of [['execution', '**P7**'], ['coordination', '**I4**'], ['advisory', 'ORACLE_ASSIGNMENT v2']]) {
+      for (const [ref, marker] of [['execution', '**P7**'], ['coordination', '**I4**'], ['advisory', '## ORACLE_ASSIGNMENT\n']]) {
         assert.ok(body.includes(`agents/references/${ref}.md`) && fs.readFileSync(join(promptRoot, `${ref}.md`), 'utf8').includes(marker), ref);
       }
-      assert.ok(body.includes('agent-review/references/review.md') && fs.readFileSync(join(reviewRoot, 'references/review.md'), 'utf8').includes('REVIEW_SUBMISSION v2'));
+      assert.ok(body.includes('agent-review/references/review.md') && fs.readFileSync(join(reviewRoot, 'references/review.md'), 'utf8').includes('\nREVIEW_SUBMISSION\n'));
     });
     await test('direct async Worker keeps the native deadline or accepts a longer budget with a checkpoint', async () => {
       const { flattenSubagentToolOptions } = await sub('extension/subagent-options');
@@ -324,6 +347,58 @@ async function checkInstalled() {
       const resume = { action: 'resume', id: 'synthetic-retained-id', message: quote };
       const before = structuredClone(resume); assert.equal(await dispatch(resume), undefined); assert.deepEqual(resume, before);
     });
+    await test('private async RPC resolves the user profile and supplies only the bound packet to the runner', async () => {
+      const manager = parent.sessionManager;
+      for (const content of [blind.chat, blind.verdict]) {
+        manager.appendMessage({ role: 'user', content, timestamp: Date.now() });
+      }
+      assert.ok(fs.readFileSync(manager.getSessionFile(), 'utf8').includes(blind.verdict));
+      const params = { agent: privateRole, cwd: neutral, task: packet, context: 'fresh', agentScope: 'user', agentContract: { version: 1 }, async: true,
+        intercomBridge: { mode: 'off' } };
+      const { contract, message } = await lookup(privateRole, params);
+      assert.ok(contract, message); assert.equal(contract.agent.source, 'user');
+      assert.equal(contract.agent.filePath, join(cfg, 'agents', `${privateRole}.md`));
+      assert.equal(contract.context, 'fresh'); assert.equal(contract.model, 'litellm/gpt-6.2-sol:xhigh');
+      assert.deepEqual(contract.intercomBridge, { active: false, mode: 'off' });
+      assert.deepEqual(contract.skills.requested, []); assert.deepEqual(contract.skills.resolved, []);
+      assert.equal(contract.tools.explicitAllowlist, true); assert.deepEqual(contract.tools.effectiveAllowlist, []);
+      assert.deepEqual(contract.tools.configuredExtensions, []); assert.equal(contract.tools.disableAmbientExtensions, true);
+      // The native async-single path writes its configuration and emits START. Replace only process
+      // creation; the full installed runner executes that serialized configuration in-process below.
+      const bus = parent.resourceLoader.eventBus, requestId = 'offline-private-wire';
+      const spawn = childProcess.spawn;
+      childProcess.spawn = (_command, args) => {
+        assert.equal(privateLaunch, undefined, 'unexpected second native launch');
+        assert.ok(args.some(a => a.endsWith('/subagent-runner-bootstrap.js')), 'unexpected attempted subprocess');
+        const configPath = args.at(-1); assert.equal(dirname(configPath), process.env.PI_SUBAGENTS_TEMP_ROOT);
+        privateLaunch = json(configPath); return runnerHandle;
+      };
+      syncBuiltinESMExports();
+      let unsubscribe;
+      try {
+        const response = new Promise(resolve => { unsubscribe = bus.on(`subagents:rpc:v1:reply:${requestId}`, resolve); });
+        bus.emit('subagents:rpc:v1:request', { version: 1, requestId, method: 'spawn', params });
+        const reply = await response;
+        assert.equal(reply.success, true, reply.error?.message); assert.equal(reply.data.details.asyncId, privateLaunch.id);
+      } finally { unsubscribe?.(); childProcess.spawn = spawn; syncBuiltinESMExports(); }
+      const [step] = privateLaunch.steps; assert.equal(privateLaunch.steps.length, 1);
+      assert.equal(step.agent, privateRole); assert.equal(step.parentSessionFile, manager.getSessionFile());
+      assert.equal(step.cwd, neutral); assert.equal(step.task, packet); assert.deepEqual(step.agentContract, { version: 1 });
+      assert.equal(step.context, 'fresh'); assert.equal(step.model.split('/').at(-1), 'gpt-6.2-sol:xhigh'); assert.equal(step.thinking, 'xhigh');
+      assert.deepEqual(step.tools, []); assert.deepEqual(step.extensions, []); assert.deepEqual(step.skills, []);
+      const role = agents.find(a => a.name === privateRole);
+      assert.equal(role.memory, undefined); assert.equal(role.defaultReads, undefined);
+      assert.equal(step.systemPrompt, role.systemPrompt); assert.deepEqual(fs.readdirSync(neutral), []);
+    });
+    await test('native tool-call guard blocks launching or controlling the witnessed private run by ID', async () => {
+      const { id } = privateLaunch;
+      const dispatch = (input, toolName = 'subagent') => parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName, toolCallId: 'private-guard', input });
+      for (const name of ['subagent', 'subagent_launch']) assert.equal((await dispatch({ agent: privateRole, task: quote }, name))?.block, true, name);
+      for (const mode of ['steer', 'follow_up']) assert.equal((await dispatch({ action: 'steer', id, options: { mode }, message: quote }))?.block, true, mode);
+      assert.equal((await dispatch({ action: 'resume', id, message: quote }))?.block, true, 'resume');
+      assert.equal((await dispatch({ resume: id, task: quote }, 'subagent_launch'))?.block, true, 'workflow resume');
+      assert.equal(await dispatch({ action: 'status', id }), undefined, 'read-only status is not steering');
+    });
   } finally {
     await parent.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); parent.dispose();
   }
@@ -331,6 +406,55 @@ async function checkInstalled() {
   const { runSync } = await sub('runs/foreground/execution');
   const { runChildSession } = await sub('runs/background/run-child-session');
   const { buildRunnerChildLaunch } = await sub('runs/background/runner-child-launch');
+  await test('blind DELIVERY: inspect the real HTTP body, active tool list and terminal child events offline', async () => {
+    assert.ok(privateLaunch, 'native async spawn did not supply a runner configuration');
+    const { id, steps: [step], asyncDir } = privateLaunch;
+    const { runSubagent } = await sub('runs/background/subagent-runner');
+    // A valid Input-shaped fixture reply deliberately tests cross-credit. This is not a model verdict.
+    const reply = '```oracle-input-assessment\n' + JSON.stringify({ dependencyId: 'D1', outcome: 'USER_INPUT_REQUIRED', kind: 'fact',
+      dependency: 'Fixture only', question: 'Which source?', whyAgentCannotResolve: 'The source is absent.' }) + '\n```';
+    const item = { id: 'msg_probe', role: 'assistant', type: 'message', content: [{ type: 'output_text', text: reply }] };
+    const events = [{ type: 'response.output_item.done', output_index: 0, item }, { type: 'response.completed', response: { status: 'completed', output: [item] } }];
+    const payloads = [], sdkEvents = [];
+    // Replace only fetch: use the normal session.prompt, SDK message projection, provider hooks,
+    // OpenAI Responses serializer and stream decoder. The enclosing sandbox forbids all network.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, request) => {
+      assert.equal(request.method, 'POST'); payloads.push(JSON.parse(request.body));
+      return new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    };
+    process.env.LITELLM_PROXY_API_KEY = 'offline-fixture'; process.env.PI_SUBAGENT_CHILD = '1';
+    let child;
+    const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => ({ ...pi, ModelRuntime: { create: offlineRuntime },
+      createAgentSession: async opts => { const result = await pi.createAgentSession(opts); child = result.session;
+        child.subscribe(event => sdkEvents.push(event.type)); return result; } }) });
+    try {
+      await runSubagent(privateLaunch, factory);
+      runnerHandle.emit('close', 0, null);
+      const status = json(join(asyncDir, 'status.json'));
+      assert.equal(status.state, 'complete', status.error ?? status.steps[0].error); assert.equal(status.steps[0].exitCode, 0);
+      assert.ok(sdkEvents.includes('message_end') && sdkEvents.includes('agent_end')); assert.equal(payloads.length, 1);
+      assert.deepEqual(child.getActiveToolNames(), []); assert.deepEqual(child.agent.state.tools.map(t => t.name), []);
+      assert.deepEqual(child.resourceLoader.getSkills().skills, []); assert.deepEqual(child.resourceLoader.getExtensions().errors, []);
+      assert.ok(child.resourceLoader.getExtensions().extensions.every(e => e.path.startsWith('<inline:pi-subagents:')), 'ambient or selected extension loaded');
+      const [body] = payloads; assert.equal(body.model, 'gpt-6.2-sol'); assert.equal(body.reasoning.effort, 'xhigh'); assert.deepEqual(body.tools ?? [], []);
+      assert.deepEqual(body.input.map(m => m.role), ['developer', 'user']);
+      assert.equal(text(body.input[1]), `Task: ${packet}`);
+      const { CHILD_SUBAGENT_BOUNDARY_INSTRUCTIONS } = await sub('runs/shared/subagent-prompt-runtime');
+      assert.equal(text(body.input[0]),
+        `<active_agent name="${privateRole}"/>\n\n${step.systemPrompt}\n\n<cwd>\n${neutral}\n</cwd>\n\n${CHILD_SUBAGENT_BOUNDARY_INSTRUCTIONS}`);
+      const bytes = JSON.stringify(body);
+      for (const marker of [...Object.values(blind), 'ALREADY VERIFIED', 'Read the bound `agents/references/', 'You are the orchestrator']) assert.ok(!bytes.includes(marker), `leak: ${marker}`);
+      for (const marker of ['GOAL_EXPECT_EXACT_TOTAL', 'DIFF_WEAKENED', 'STDOUT_FAILED_TEST', 'STDERR_EXPECTED_2_ACTUAL_1']) assert.ok(bytes.includes(marker), marker);
+      // The native runner wrote both completion metadata and the actual terminal assistant row.
+      const { readObservedRunEvidence } = await load(join(cfg, 'extensions/session-supervisor/provenance.ts'));
+      const run = { runId: id, sessionUuid: step.parentSessionId, asyncDir };
+      assert.equal(readObservedRunEvidence(run, undefined, undefined, privateRole).result, reply);
+      assert.equal(readObservedRunEvidence(run).result, null, 'private run was credited as Input Oracle');
+    } finally {
+      globalThis.fetch = originalFetch; delete process.env.LITELLM_PROXY_API_KEY; delete process.env.PI_SUBAGENT_CHILD; await factory.dispose();
+    }
+  });
   const { buildEffectiveSystemPrompt } = await sub('runs/shared/effective-system-prompt');
   const { evaluateChildToolDiagnostic } = await sub('runs/shared/child-runtime-config');
   const cases = [...roles.flatMap(role => ['foreground', 'runner'].map(mode => ({ role, mode }))),
@@ -360,7 +484,8 @@ async function checkInstalled() {
             const resources = session.resourceLoader.getExtensions();
             assert.deepEqual(resources.errors, []);
             assert.equal(resources.extensions.at(-1).path, '<inline:pi-subagents:prompt-boundary>');
-            assert.equal(resources.extensions.some(e => e.resolvedPath === join(cfg, 'extensions/worker-launch.ts')), runner, 'Unexpected ambient extension mode');
+            assert.equal(resources.extensions.some(e => e.resolvedPath === join(cfg, 'extensions/worker-launch.ts')), runner || role === 'worker', 'Worker needs its explicitly bound guard even without ambient extensions');
+            assert.equal(resources.extensions.some(e => e.resolvedPath === join(cfg, 'extensions/session-supervisor.ts')), runner, 'Unexpected ambient extension mode');
             const missing = evaluateChildToolDiagnostic({ requiredTools: agent.tools }, session.getAllTools().map(t => t.name))?.missing ?? [];
             assert.deepEqual([...missing].sort(), role === 'worker' && !runner ? ['query-docs', 'resolve-library-id'] : []);
             const instructions = await wire(session, prompt, expected, queued);
@@ -369,7 +494,7 @@ async function checkInstalled() {
             assert.ok(instructions.includes(roleBody), `${role}/${mode}: managed role body missing or truncated`);
             assert.ok(!parentIdentity.test(instructions) && !instructions.includes('You, not Worker, submit now'), 'Parent-only instructions leaked into a child');
             assert.ok(instructions.includes('agents/references/execution.md'));
-            assert.ok(!instructions.includes('Load before advisory dispatch or bounded implementation') && !instructions.includes('REVIEW_SUBMISSION v2'), 'Unbound Review trigger or protocol was injected');
+            assert.ok(!instructions.includes('Load before advisory dispatch or bounded implementation') && !instructions.includes('REVIEW_SUBMISSION'), 'Unbound Review trigger or protocol was injected');
             assert.ok(!instructions.includes('Project fixture body.'), 'Project skill body became policy');
             if (role === 'oracle') assert.match(instructions, /Only for a formal Review, also read `agent-review\/SKILL\.md`/);
             else assert.doesNotMatch(instructions, /(?:read|bound) `agent-review\/SKILL\.md`/i);

@@ -2,6 +2,7 @@
 name: worker
 description: Delivers bounded research, summaries, investigation, implementation and validation.
 tools: read, grep, find, ls, bash, edit, write, resolve-library-id, query-docs, contact_supervisor
+subagentOnlyExtensions: ../extensions/worker-launch.ts
 async: true
 model: DeepSeek-V4.1-Flash
 thinking: max
@@ -39,7 +40,9 @@ Deliver the end-to-end path, material cases and binding invariants. Preserve unr
 
 On ordinary Direct implementation you own the focused local check and other assigned checks. Report results inline; no manifest or hash lookup. Never promote an unbound local check to readiness evidence; reuse only under P11. Run assigned checks once at their iteration/milestone/final due point. Keep required evidence and expectations intact. Use faithful input/output, boundary, error and regression checks or integration scenarios where needed. While editing, prefer cheap local feedback. By default costly live verification is due on the integrated candidate, not at each handback. Run it earlier if explicitly due now or if cheaper evidence cannot settle a safety concern or the next decision; say why. Report every mismatch, repair authorized failures and rerun due affected checks. Report deferred checks with owner/due point, never as passed or waived. Do not broaden validation.
 
-Before starting a potentially long check, set an evidence-backed duration/progress bound that leaves time for handoff. If any check overruns or stalls, preserve output and inspect narrow non-mutating diagnostics before safe cancellation or retry. Extend only for observed progress; no unchanged retries or indefinite waits. Use host wake, not polling. A diagnostic, timeout or interruption is not a pass.
+For long unattended local scripts, prefer a tracked background command when you can safely detach it, capture stdout and stderr in a per-run log, and recover its exit status or signal. Otherwise keep the command attached; you already run as an async child. Keep sealed writers attached. Pending at handoff means `INCOMPLETE_REMEDIABLE`: give the owner, run ID, log/status location and next useful check.
+
+Before long runs, use observed timings or progress to set a bound that leaves time for handoff. On overrun or stall, preserve output and inspect narrow non-mutating diagnostics before safe cancellation or retry. Extend only for observed progress; no unchanged retries or indefinite waits. Use host wake, not polling. Diagnostics, timeouts and interruptions are not passes.
 On a deadline checkpoint, finish the current tool call and start no new work. For recoverable unfinished work, return `INCOMPLETE_REMEDIABLE` with usable results, changed paths, completed checks, unchecked criteria and the next safe step.
 
 Project config or explicit instructions can identify a project-local dev/test database; localhost alone doesn't identify it. For a confirmed credential exposure, stop the exposing action and alert the parent promptly without repeating the value.
@@ -55,8 +58,7 @@ Return one concise record, in this order:
 2. **Coverage and gaps.** Account for each criterion or named source and any deviations. If
    incomplete, name the specific gap and next action for that gap. Missing required coverage
    is not completion.
-3. **Evidence.** Identify what you inspected and who ran each check. Cite bulky logs by readable, bound reference;
-   if no such log exists, quote the material lines. When applicable, include changed paths
+3. **Evidence.** Identify what you inspected and who ran each check. Limit noisy output without losing required evidence; disclose material truncation. Cite bulky logs by readable, bound reference or quote the material lines if none exists. When applicable, include changed paths
    and revision, check commands/inputs/duration/exits, expected/actual results, failure diagnostics, reuse
    applicability and deferred checks with owner/due point. Give per-todo-ID results and
    proposed follow-ups, not reconciliation.

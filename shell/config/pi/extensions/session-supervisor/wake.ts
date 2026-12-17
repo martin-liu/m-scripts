@@ -8,7 +8,7 @@
  *     whether the claim is backed by a currently-live owner.
  *   * `BlockedDeclaration` — a user dependency, an external dependency, or
  *     exhausted recovery. Parsing does NOT authorize a question.
- *   * `UserInputAssessment` — the versioned fenced JSON an Oracle run must carry
+ *   * `UserInputAssessment` — the fenced JSON an Oracle run must carry
  *     for a user-owned dependency to become askable. This module reads the
  *     assessment and its fence; the supervisor still verifies provenance,
  *     completion, and the `USER_QUESTION:` sibling line before anything is asked.
@@ -148,9 +148,8 @@ export function humanWaitingLeadingClause(payload: string): boolean {
   );
 }
 
-/** User-owned branch of the Input v1 contract in agents/references/advisory.md. */
+/** User-owned branch of the Input contract in agents/references/advisory.md. */
 export interface UserInputAssessment {
-  version: 1;
   outcome: "USER_INPUT_REQUIRED";
   dependencyId: string;
   kind: "authorization" | "access" | "fact" | "product-intent";
@@ -180,13 +179,13 @@ export function parseUserInputAssessment(result: unknown): UserInputAssessment |
   if (parsed === null || typeof parsed !== "object") return null;
   const record = parsed as Record<string, unknown>;
 
-  const { version, outcome, dependencyId, kind, dependency, question, whyAgentCannotResolve } = record;
-  if (version !== 1 || outcome !== "USER_INPUT_REQUIRED") return null;
+  const { outcome, dependencyId, kind, dependency, question, whyAgentCannotResolve } = record;
+  if (outcome !== "USER_INPUT_REQUIRED") return null;
   if (kind !== "authorization" && kind !== "access" && kind !== "fact" && kind !== "product-intent") return null;
   if (!nonblank(dependencyId) || !nonblank(dependency) || !nonblank(question) || !nonblank(whyAgentCannotResolve)) return null;
-  // All seven required fields are present. Any other field (including an agent decision) is incompatible.
-  if (Object.keys(record).length !== 7) return null;
-  return { version, outcome, dependencyId, kind, dependency, question, whyAgentCannotResolve };
+  // All six required fields are present. Any other field (including an agent decision) is incompatible.
+  if (Object.keys(record).length !== 6) return null;
+  return { outcome, dependencyId, kind, dependency, question, whyAgentCannotResolve };
 }
 
 /** A competing named return or unfinished assessment makes the whole result unusable. */
