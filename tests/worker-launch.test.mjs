@@ -261,3 +261,16 @@ test("guarded inputs reach native dispatch with fresh scoped contracts; only ID-
     assert.deepEqual(native(resume, "subagent_resume"), { ok: true, params: { action: "resume", ...resume } });
   } finally { hook.deregister(); }
 });
+
+test("long shell sleeps are refused in favor of a scheduled check; short waits and mentions pass", t => {
+  const bash = command => handle({ toolName: "bash", input: { command } });
+  for (const command of ["sleep 7200; cat run.log", "cd /x && sleep 2h && ls", "sleep 600", "bash -c 'sleep 30m; check'",
+    "while true; do sleep 900; done", "python train.py\nsleep 1.5h", "ssh host \"sleep 3600; tail log\""]) {
+    assert.match(bash(command)?.reason ?? "", /schedule_task/, command);
+  }
+  for (const command of ["sleep 5 && curl x", "for i in 1 2; do sleep 60; done", "sleep 599", "grep -r sleep src", "echo sleep 7200",
+    "timeout 7200 python train.py", "kubectl run x -- sleep infinity"]) assert.equal(bash(command), undefined, command);
+  process.env.PI_SUBAGENT_CHILD = "1";
+  t.after(() => { delete process.env.PI_SUBAGENT_CHILD; });
+  assert.match(bash("sleep 3600").reason, /INCOMPLETE_REMEDIABLE/);
+});

@@ -32,6 +32,13 @@ function groupHasWorker(group: unknown): boolean {
 }
 
 /** Bind new orchestrator assignments to fresh context, user roles, model pins and return contracts. */
+/** A single shell `sleep` of 10 minutes or more. Short waits and `sleep` mentioned as an argument pass. */
+export function longSleep(command: string): boolean {
+  const unit: Record<string, number> = { "": 1, s: 1, m: 60, h: 3600, d: 86400 };
+  return [...command.matchAll(/(?:^|[;&|({"'\n]|\b(?:do|then|else)\s)\s*sleep\s+(\d+(?:\.\d+)?)([smhd]?)\b/g)]
+    .some(([, n, u]) => Number(n) * unit[u] >= 600);
+}
+
 export default function workerLaunch(pi: ExtensionAPI) {
   // Read child-only bindings at registration, while the native runner has installed its environment.
   const childEnv = process.env.PI_SUBAGENT_EXTENSION_BINDINGS;
@@ -39,6 +46,10 @@ export default function workerLaunch(pi: ExtensionAPI) {
   if (childEnv) try { child = JSON.parse(childEnv)[WORKER_BINDING]; } catch { badBinding = true; }
   pi.on("tool_call", (event, ctx) => {
     const input = event.input as Record<string, unknown>;
+    if (event.toolName === "bash" && longSleep(String(input.command ?? ""))) return { block: true, reason:
+      "Don't sleep 10 minutes or more: it blocks this session and nothing else gets done. " + (process.env.PI_SUBAGENT_CHILD
+        ? "Do other assigned work, or hand back INCOMPLETE_REMEDIABLE with the run ID, log or status location and when to check next; the parent schedules the check."
+        : "Book one check with schedule_task({ id, prompt, delayMs, waitForResult: true }), do other ready work, or end your turn; it wakes you.") };
     if (badBinding) return {block:true,reason:"Malformed host child-extension binding"};
     const pin = child ?? activeGate(ctx?.sessionManager?.getSessionFile?.() ?? "");
     if (pin) {
