@@ -2544,6 +2544,36 @@ test("installed Pi: stream lifecycle", native, async t => {
     assert.equal(peers.W2, W2); assert.match(index(again), /\[W2\].* done /);
   });
 
+  await t.test("a new stream continues an earlier Pi session by ID or file, in its own folder, never a shared, open or unknown one", async t => {
+    let old, second, live = true;
+    const adopt = (id, session, args = {}) => newStream(id, { session, ...args });
+    const peers = await group(t, { pm: [() => adopt("open", old.id), () => adopt("a", old.id), () => adopt("b", second.file),
+      () => [adopt("taken", old.id), adopt("moved", second.id, { folder: pm.cwd }), adopt("unknown", "019f0000-0000-7000-8000-000000000000"), adopt("junk", "./junk.jsonl")],
+      [start("W1"), start("W2")], [read("r1", { stream: "W1" }), read("r2", { stream: "W2" })], p => [settle("W1")(p), settle("W2")(p)], done],
+      W1: [ready("W1"), done], W2: [ready("W2"), done] }, false, false, DEBOUNCE,
+      { auto: true, batchMs: 5000, options: { retireMs: 200, running: async id => { assert.match(id, /^[\w-]{36}$/); const was = live; live = false; return was; } } });
+    const { pm } = peers, { SessionManager } = await import(join(sdk, "dist/index.js")), other = join(pm.cwd, "../earlier");
+    const earlier = (folder, text) => {
+      const sm = SessionManager.create(folder, join(pm.cwd, "sessions"));
+      sm.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+      sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "Noted." }], api: "openai-responses", provider: "fixture", model: "W1", stopReason: "stop", timestamp: Date.now(),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+      return { id: sm.getSessionId(), file: sm.getSessionFile() };
+    };
+    mkdirSync(other); const folder = realpathSync(other);
+    old = earlier(folder, "The best threshold was 0.42."); second = earlier(folder, "Second line of work.");
+    writeFileSync(join(pm.cwd, "junk.jsonl"), "{}\n");
+    pm.confirm = true;
+    await pm.say("Take over the earlier work."); refused(pm, "open", /still open in Pi Web/); await until(() => pm.project().status === "delivered", "both delivered");
+    okay(pm, "a", "b"); refused(pm, "taken", /already belongs to W1/); refused(pm, "moved", /Omit folder/);
+    refused(pm, "unknown", /No saved sessions have the ID/); refused(pm, "junk", /not a saved Pi session/);
+    assert.match(pm.preview, new RegExp(`Folder: .*earlier\n\nContinues session ${second.id}, last used .*Close it everywhere else first`));
+    assert.deepEqual(pm.launches.map(l => [l.name, l.folder, l.session]), [["W1", folder, old.file], ["W2", folder, second.file]]);
+    assert.match(peers.W1.calls[0].join(" "), /threshold was 0\.42/); assert.equal(peers.W1.file, old.file);
+    assert.equal(dirname(file(pm, "W1")), join(pm.cwd, ".tmp/streams"));
+    await until(() => peers.W1.closed && peers.W2.closed, "adopted sessions close by themselves");
+  });
+
   await t.test("a stream can work in a Git worktree or another repository; its file stays with the PM", async t => {
     const { execFileSync } = await import("node:child_process");
     const peers = await group(t, { pm: [p => [newStream("tree", { folder: p.tree }), newStream("repo", { folder: p.other }), newStream("gone", { folder: "/no/such/folder" })],

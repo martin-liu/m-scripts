@@ -5,24 +5,28 @@ import { existsSync, readFileSync } from "node:fs";
 export type Launch = { group: string; name: string; folder: string; session?: string };
 
 /** Pi Web runs every session in its own server, so its local API is the only way to add one there. */
-async function piWeb(path: string, body: object) {
+async function piWeb(path: string, body?: object) {
   const { PORT, PI_WEB_HOSTNAME: host = "", PI_WEB_PASSWORD: password } = process.env;
   const name = !host || host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   const origin = `http://${name}:${PORT}`;
-  const response = await fetch(origin + path, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(30_000), headers: {
+  const response = await fetch(origin + path, { method: body ? "POST" : "GET", body: body && JSON.stringify(body), signal: AbortSignal.timeout(30_000), headers: {
     "content-type": "application/json", origin, ...(password ? { authorization: `Basic ${Buffer.from(`pi:${password}`).toString("base64")}` } : {}) } });
-  if (response.ok) return;
+  if (response.ok) return response.json().catch(() => undefined);
   const reason = await response.json().then((r: any) => r?.error, () => undefined);
-  throw Error(`Pi Web did not open the session (${response.status}${reason ? `: ${reason}` : ""}).`);
+  throw Error(`Pi Web did not answer for the session (${response.status}${reason ? `: ${reason}` : ""}).`);
 }
+
+const inPiWeb = () => !!(globalThis as any)[Symbol.for("@agegr/pi-web/session-liveness/v1")] && !!process.env.PORT;
+/** A session already open in this Pi Web would not notice that it now belongs to a stream. */
+export const running = async (id: string): Promise<boolean> => inPiWeb() && (await piWeb(`/api/agent/${encodeURIComponent(id)}?systemPrompt=0`))?.running === true;
 
 export async function launch(pi: ExtensionAPI, l: Launch) {
   // A session that never had a conversation has no file to reopen.
   const saved = l.session && existsSync(l.session) ? l.session : undefined;
-  if ((globalThis as any)[Symbol.for("@agegr/pi-web/session-liveness/v1")] && process.env.PORT) {
-    if (!saved) return piWeb("/api/agent/new", { cwd: l.folder, type: "prompt", message: `/streams join ${l.name} ${l.group}` });
+  if (inPiWeb()) {
+    if (!saved) return void await piWeb("/api/agent/new", { cwd: l.folder, type: "prompt", message: `/streams join ${l.name} ${l.group}` });
     const id = JSON.parse(readFileSync(saved, "utf8").split("\n", 1)[0]).id;
-    return piWeb(`/api/agent/${encodeURIComponent(id)}`, { type: "get_state" });
+    return void await piWeb(`/api/agent/${encodeURIComponent(id)}`, { type: "get_state" });
   }
   if (!process.env.ZELLIJ_SESSION_NAME)
     throw Error(`Cannot open a session for ${l.name} from this terminal. Use Pi Web or Zellij, or ask the user to run /streams join ${l.name} in another Pi.`);

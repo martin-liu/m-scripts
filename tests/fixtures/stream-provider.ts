@@ -34,6 +34,9 @@ function step(messages: Message[], other: string): Step {
   }
   if (text.includes('Continue') && n < 2) return n ? [send('W3', 'Finish the interrupted run.')] : [tool('stream_status')];
   if (text.includes('More on W1') && !n) return [send('W1', 'One more case.')];
+  const old = /Take over (\S+)/.exec(text)?.[1];
+  if (old && !n) return [tool('stream', { action: 'open', title: 'Earlier work', ask: 'Take over the earlier work.', deliverable: 'Result W4', session: old })];
+  if (old && n === 1 && /W4 opened/.test(results[0])) return [send('W4', 'Finish the earlier work.')];
   const project = messages.map(textOf).findLast(t => t.startsWith('[Stream project]')) ?? '';
   return /unresolved: |no running contract/.test(project) ? 'Streams are running.' : 'All done.\n\nSTATUS:DONE';
 }

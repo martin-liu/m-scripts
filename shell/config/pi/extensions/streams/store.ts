@@ -959,7 +959,7 @@ export class Store extends Reader {
     const used = this.streams(group).map(s => Number(/^W(\d+)$/.exec(s.name)?.[1] ?? 0));
     return `W${Math.max(0, ...used) + 1}`;
   }
-  openStream(o: Owner, request: string, s: Pick<Stream, "name" | "title" | "ask" | "deliverable" | "folder">, anchor?: Anchor): Stream {
+  openStream(o: Owner, request: string, s: Pick<Stream, "name" | "title" | "ask" | "deliverable" | "folder">, anchor?: Anchor, session?: string): Stream {
     this.tx(() => {
       if (o.stream !== PM || !this.owns(o)) throw Error("Only the current PM can open a stream.");
       const goal = this.activeGoal(o, request);
@@ -970,6 +970,8 @@ export class Store extends Reader {
       }
       this.db.prepare("INSERT INTO streams(gid,name,title,ask,deliverable,folder,status) VALUES(?,?,?,?,?,?,'open')")
         .run(o.group, s.name, s.title, s.ask, s.deliverable, s.folder);
+      // Offline until the first contract reopens it, like any closed stream session.
+      if (session) this.db.prepare("INSERT INTO members(gid,stream,session,pid,state,state_at,heartbeat) VALUES(?,?,?,0,'idle',?,?)").run(o.group, s.name, session, Date.now(), Date.now());
     });
     this.streamFile(o.group, s.name);
     this.writeIndex(o.group);

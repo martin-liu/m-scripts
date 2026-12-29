@@ -87,8 +87,10 @@ and GPU training. A pilot size is not a cap. Explicit limits, access rules and p
 protections still apply.
 
 `/streams` and `node bin/pi-stream-status.mjs --json` show status and idle times without model tokens.
-In another terminal, join by hand with `/streams join W3`. After an upgrade, `/reload` every Pi
-session or restart Pi Web. Old tracks are not migrated.
+In another terminal, join by hand with `/streams join W3`. To carry unfinished work over from an
+earlier Pi session, close it and give the PM its session ID; a new stream continues that
+conversation. After an upgrade, `/reload` every Pi session or restart Pi Web. Old tracks are not
+migrated.
 
 Claude Code can be the PM instead (experimental, Node 26). Run
 `claude --plugin-dir shell/config/claude-plugins/stream-pm` in your project (use the full path),

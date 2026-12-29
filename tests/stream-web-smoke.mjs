@@ -69,6 +69,8 @@ try {
   const { sessionId: pm } = await post('/api/agent/new', { cwd: work, type: 'prompt', message: 'hello' });
   const say = message => post(`/api/agent/${pm}`, { type: 'prompt', message });
   await until('first turn', () => calls().length === 1); browser(pm); await delay(300);
+  const { sessionId: old } = await post('/api/agent/new', { cwd: other, type: 'prompt', message: 'earlier work' });
+  await until('earlier session', () => calls().length === 2);
   await say('/streams'); await until('PM joined', () => member('pm')?.token);
   await say('Compare ideas.');
   await until('three sessions', () => ['W1', 'W2', 'W3'].every(n => member(n)?.token), 40_000);
@@ -97,6 +99,18 @@ try {
   await say('More on W1.'); await until('reopened W1', () => goal().reason === 'delivered' && turns() === 2, 40_000);
   assert.equal(idOf('W1'), w1);
   ok('a later request reopened the finished stream with its context');
+
+  await until('PM idle', async () => !(await (await fetch(`${base}/api/agent/${pm}`, { headers })).json()).state.isStreaming);
+  await post(`/api/agent/${old}`, { type: 'get_state' }); const seen = asked.length;
+  await say(`Take over ${old}`); await until('refused', () => calls().some(c => c.text.includes('still open in Pi Web')));
+  assert.equal(member('W4'), undefined); assert.equal(asked.length, seen);
+  kill('SIGKILL'); await delay(500); await boot();
+  await post(`/api/agent/${pm}`, { type: 'get_state' }); browser(pm); await delay(500);
+  await say(`Take over ${old}`); await until('earlier session delivered', () => sql("SELECT name FROM streams WHERE name='W4' AND status='done'").length === 1, 40_000);
+  assert.equal(idOf('W4'), old); assert.match(asked.at(-1).message, new RegExp(`Folder: ${other}\\n\\nContinues session ${old}`));
+  assert.match(readFileSync(sql("SELECT file FROM streams WHERE name='W4'")[0].file, 'utf8'), new RegExp(`Updated by W4 in ${other}`));
+  await until('earlier session closed', async () => !await running(old));
+  ok('a new stream continued an earlier session by its ID, but not while it was open');
 } catch (e) {
   console.error(e, { asked: asked.map(a => a.title), notes, last: calls().slice(-6) }, readFileSync(join(root, 'server.log'), 'utf8').slice(-1500));
   process.exitCode = 1;
