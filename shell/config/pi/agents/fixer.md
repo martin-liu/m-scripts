@@ -5,7 +5,6 @@ tools: read, grep, find, ls, bash, edit, write, resolve-library-id, query-docs, 
 async: true
 model: DeepSeek-V4.1-Flash
 thinking: max
-advertise: true
 systemPromptMode: replace
 inheritProjectContext: true
 inheritGlobalContext: false

@@ -43,7 +43,7 @@ for (const plain of [false, true]) test(plain
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
   }
   const pi = await import(join(sdk, "dist/index.js"));
-  assert.ok(["1.7.0", "1.8.0", "1.10.0"].includes(pi.VERSION), `Unsupported Pi input boundary: ${pi.VERSION}`);
+  assert.ok(["1.7.0", "1.8.0", "1.10.0", "1.11.0"].includes(pi.VERSION), `Unsupported Pi input boundary: ${pi.VERSION}`);
   const { AuthStorage } = await import(join(sdk, "dist/core/auth-storage.js"));
   const { registerSessionSupervisor, GATE_ENTRY } = await import("../shell/config/pi/extensions/session-supervisor.ts");
   const runtime = await pi.ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });

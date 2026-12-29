@@ -8,7 +8,8 @@ const readActions = new Set(["get", "status", "list", "events", "result", "guide
 function targetsPrivate(input: Record<string,unknown>, branch: readonly any[]): boolean {
   // Include old request generations: private runs never become steerable on resume or replacement.
   const fields = record(input.options) ? { ...input.options, ...input } : input;
-  const targets = [fields.id, fields.dir, fields.runId, fields.resume, fields.toolCallId].filter((v): v is string => typeof v === "string" && !!v.trim()).map(v => basename(v.trim()));
+  const targets = [fields.id, fields.ids, fields.dir, fields.runId, fields.resume, fields.toolCallId].flat()
+    .filter((v): v is string => typeof v === "string" && !!v.trim()).map(v => basename(v.trim()));
   return targets.some(t => branch.some(e => e?.type === "custom" && ["pi:xdev:transport:v1","session-supervisor:provenance:v1"].includes(e.customType) && (e.data?.agent === privateRole || e.data?.role === privateRole) && [e.data.runId,e.data.call].some(id => typeof id === "string" && id.startsWith(t))));
 }
 const groupPrivate = (v:unknown): boolean => Array.isArray(v) && v.some(c => record(c) && (String(c.agent).trim() === privateRole || groupPrivate(c.parallel)));
@@ -44,14 +45,23 @@ export default function workerLaunch(pi: ExtensionAPI) {
       const reason = guardedMutation(pin,event.toolName,input,ctx?.cwd ?? process.cwd());
       if (reason) return {block:true,reason};
     }
-    if (event.toolName !== "subagent" && event.toolName !== "subagent_launch") return;
+    const control = ["subagent_steer", "subagent_resume", "subagent_stop"].includes(event.toolName);
+    if (!control && event.toolName !== "subagent" && event.toolName !== "subagent_launch") {
+      // 0.91 exposes workflows and management as separate tools, including deferred ones.
+      if (pin && event.toolName.startsWith("subagent_") &&
+          !["subagent_agents", "subagent_status", "subagent_wait", "subagent_reply"].includes(event.toolName) &&
+          !["list", "show", "history", "status"].includes(String(input.op)))
+        return { block: true, reason: "Enrolled work allows direct assignments, replies and read-only inspection only" };
+      return;
+    }
     if (String(input.agent).trim() === privateRole || [input.tasks,input.chain,input.parallel,record(input.args) && input.args.tasks].some(groupPrivate)) return reserved;
-    if ((specified(input.action) && !readActions.has(String(input.action))) || specified(input.resume) || event.toolName === "subagent_launch") {
+    const mutating = control || (specified(input.action) && !readActions.has(String(input.action)));
+    if (mutating || specified(input.resume) || event.toolName === "subagent_launch") {
       if (targetsPrivate(input,ctx?.sessionManager?.getBranch?.() ?? [])) return reserved;
     }
     if (specified(input.extensionBindings) && record(input.extensionBindings) && WORKER_BINDING in input.extensionBindings || record(input.options) && record(input.options.extensionBindings) && WORKER_BINDING in input.options.extensionBindings) return {block:true,reason:"The enrolled Worker binding is host-owned"};
     if (pin) {
-      if (child || event.toolName !== "subagent_launch" && specified(input.action) && !readActions.has(String(input.action))) return {block:true,reason:"Enrolled work allows fresh direct assignments and read-only run inspection only"};
+      if (child || event.toolName !== "subagent_launch" && mutating) return {block:true,reason:"Enrolled work allows fresh direct assignments and read-only run inspection only"};
       if (!specified(input.action) && (event.toolName !== "subagent" || !["worker","oracle","planner"].includes(String(input.agent).trim()) || specified(input.resume))) return directOnly;
     }
     if (event.toolName === "subagent_launch") {
@@ -80,6 +90,10 @@ export default function workerLaunch(pi: ExtensionAPI) {
       return { block: true, reason: "Worker launch options must be an object." };
     }
     const options = raw ?? {};
+    if (specified(options.timeoutMs) && (!Number.isSafeInteger(options.timeoutMs) || Number(options.timeoutMs) < 1 ||
+        (specified(input.timeoutMs) && input.timeoutMs !== options.timeoutMs))) {
+      return { block: true, reason: "Set a single positive integer timeoutMs at launch." };
+    }
     // Older declarations also accept flat options. Reject conflicts rather than dropping them.
     for (const fields of [input, options]) {
       if (specified(fields.model) || specified(fields.modelOrigin)) {
@@ -110,6 +124,11 @@ export default function workerLaunch(pi: ExtensionAPI) {
       }
       input.async = true;
     }
-    input.options = { ...options, context: "fresh", agentScope: "user", agentContract: { version: 1 }, ...(pin && role === "worker" ? {extensionBindings:{[WORKER_BINDING]:pin}} : {}) };
+    const canonicalOptions = { ...options };
+    delete canonicalOptions.context;
+    if (specified(options.timeoutMs)) input.timeoutMs = options.timeoutMs;
+    delete canonicalOptions.timeoutMs;
+    input.context = "fresh";
+    input.options = { ...canonicalOptions, agentScope: "user", agentContract: { version: 1 }, ...(pin && role === "worker" ? {extensionBindings:{[WORKER_BINDING]:pin}} : {}) };
   });
 }

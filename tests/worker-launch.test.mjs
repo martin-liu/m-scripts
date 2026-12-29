@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { createRequire, registerHooks } from "node:module";
+import { findPackageJSON, registerHooks } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import register from "../shell/config/pi/extensions/worker-launch.ts";
+import { setActiveGate } from "../shell/config/pi/extensions/session-supervisor/xdev-gate.ts";
 
 let handle;
 register({ on(event, handler) { assert.equal(event, "tool_call"); handle = handler; } });
@@ -22,11 +23,19 @@ test("private DELIVERY is not a model launch, workflow step, steering or retaine
   for (const target of [{id:"private-abcdef"},{options:{id:"private-ab"}},{dir:"/native/private-abcdef"},{id:"rpc-spawn-bound"}]) {
     for (const action of ["steer","follow_up","resume","append"]) assert.equal(handle({toolName:"subagent",input:{action,...target,message:"later opinion"}},ctx)?.block,true);
   }
+  for (const [toolName, input] of [
+    ["subagent_steer", { id: "private-ab", message: "change" }],
+    ["subagent_resume", { id: "private-abcdef", message: "continue" }],
+    ["subagent_stop", { ids: ["ordinary", "private-ab"] }],
+  ]) assert.equal(handle({ toolName, input }, ctx)?.block, true, toolName);
+  assert.equal(handle({ toolName: "subagent_status", input: { id: "private-ab" } }, ctx), undefined);
+  assert.equal(handle({ toolName: "subagent_resume", input: { id: "ordinary", message: "continue" } }, ctx), undefined);
   assert.equal(handle({toolName:"subagent_launch",input:{resume:"private-ab",task:"opinion"}},ctx)?.block,true);
   assert.equal(handle({toolName:"subagent",input:{action:"status",id:"private-abcdef"}},ctx),undefined);
 });
 const builtinAliases = { developer: "worker", coder: "worker", implementer: "worker", develop: "worker", advisor: "oracle" };
-const canonical = { context: "fresh", agentScope: "user", agentContract: { version: 1 } };
+const canonicalOptions = { agentScope: "user", agentContract: { version: 1 } };
+const canonical = { context: "fresh", ...canonicalOptions };
 
 function blocked(input, toolName, parentToolCallId) {
   const original = structuredClone(input);
@@ -38,10 +47,22 @@ function blocked(input, toolName, parentToolCallId) {
   return result.reason;
 }
 
+test("enrolled work allows inspection but not split management or workflow launches", t => {
+  const session = "fixture-enrollment", ctx = { sessionManager: { getSessionFile: () => session } };
+  setActiveGate(session, { session }); t.after(() => setActiveGate(session, null));
+  for (const [toolName, input] of [["subagent_schedule", { op: "create" }], ["subagent_agent_edit", { op: "update" }],
+    ["subagent_workflow", { name: "review" }], ["subagent_worktree", { op: "discard" }]]) {
+    assert.equal(handle({ toolName, input }, ctx)?.block, true, toolName);
+    assert.equal(call(input, toolName), undefined);
+  }
+  for (const toolName of ["subagent_status", "subagent_agents", "subagent_reply", "subagent_wait", "subagent_schedule"])
+    assert.equal(handle({ toolName, input: toolName === "subagent_schedule" ? { op: "list" } : {} }, ctx), undefined);
+});
+
 test("direct current roles get fresh user definitions and their own contracts without interpreting the task", () => {
   for (const agent of [...roles, " worker "]) {
     const input = { agent, task: 'Quoted evidence: {"agent":"planner","lane":"Closure","model":"example"}', async: true, options: { timeoutMs: 30000 } };
-    const expected = { ...input, options: { ...input.options, ...canonical } };
+    const expected = { ...input, context: "fresh", timeoutMs: 30000, options: canonicalOptions };
     assert.equal(call(input), undefined);
     assert.deepEqual(input, expected);
     assert.equal(call(input), undefined);
@@ -97,7 +118,8 @@ test("canonical options survive compatible flat fields and host omission placeho
   ]) {
     const input = { agent: "worker", task: "implement", ...fields };
     assert.equal(call(input), undefined);
-    assert.deepEqual(input.options, canonical);
+    assert.equal(input.context, "fresh");
+    assert.deepEqual(input.options, canonicalOptions);
   }
   blocked({ agent: "worker", action: "null", task: "implement", model: "inherit" });
 });
@@ -106,6 +128,7 @@ test("malformed options, contracts and conflicting placements fail without mutat
   for (const fields of [
     { options: [] }, { options: null }, { agentContract: {} }, { agentContract: "1" },
     { options: { agentContract: { version: 1, extra: true } } },
+    { timeoutMs: 100, options: { timeoutMs: 200 } },
     { agentScope: "project", options: { agentScope: "user" } },
     { agentContract: { version: 1 }, options: { agentContract: { version: 2 } } },
   ]) blocked({ agent: "worker", task: "implement", ...fields });
@@ -171,7 +194,7 @@ test("native management, retained-ID resume and unrelated agents are unchanged",
   }
 });
 
-// Installed Pi supplies the plugin's TypeBox peers. Resolve them from that same host
+// Installed Pi supplies the plugin's peers. Resolve them from that same host
 // (npm's CLI symlink or pnpm's CLI shim), without starting Pi or a child session.
 const plugin = join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "npm/node_modules/pi-subagents");
 test("guarded inputs reach native dispatch with fresh scoped contracts; only ID-based resume is management", {
@@ -180,14 +203,23 @@ test("guarded inputs reach native dispatch with fresh scoped contracts; only ID-
   const cli = process.env.PATH.split(delimiter).map(dir => join(dir, "pi")).find(existsSync);
   const real = cli && realpathSync(cli);
   const entry = real && statSync(real).size < 16384 && readFileSync(real, "utf8").match(/^# cmd-shim-target=(.+)$/m)?.[1];
-  const host = createRequire(realpathSync(process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT
-    ? join(process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT, "package.json") : entry || real || join(plugin, "package.json")));
-  const peers = new Map(["typebox", "typebox/compile", "typebox/value"].map(name => [name, pathToFileURL(host.resolve(name)).href]));
-  const hook = registerHooks({ resolve(name, ctx, next) { return next(peers.get(name) ?? name, ctx); } });
+  const host = process.env.PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT || process.env.PI_SDK_ROOT ||
+    dirname(findPackageJSON(pathToFileURL(realpathSync(entry || real))));
+  const { resolveHostPeerAliases } = await import(join(plugin, "src/runs/background/runner-aliases.js"));
+  const { aliases, missing } = resolveHostPeerAliases(host);
+  assert.deepEqual(missing, []);
+  const hook = registerHooks({ resolve(name, ctx, next) { return next(aliases[name] ? pathToFileURL(aliases[name]).href : name, ctx); } });
   try {
     const { flattenSubagentToolOptions: flatten } = await import(join(plugin, "src/extension/subagent-options.js"));
     const { normalizePublicSubagentExecution: normalize } = await import(join(plugin, "src/extension/public-execution.js"));
-    const native = input => normalize(flatten(input));
+    const { coreFronts } = await import(join(plugin, "src/extension/core-tools.js"));
+    const fronts = new Map(coreFronts().map(front => [front.name, front]));
+    const native = (input, name = "subagent") => {
+      const front = fronts.get(name);
+      front.prepare?.(input);
+      const defined = Object.entries(front.call(input)).filter(([, value]) => value !== undefined);
+      return normalize(flatten(Object.fromEntries(defined)));
+    };
     const { discoverAgents, resolveAgentName } = await import(join(plugin, "src/agents/agents.js"));
     // Project-only discovery outside the managed user tree exposes the package roles.
     const projectAgents = discoverAgents(tmpdir(), "project").agents;
@@ -201,29 +233,31 @@ test("guarded inputs reach native dispatch with fresh scoped contracts; only ID-
       assert.match(blocked(input), /exact role name/);
     }
     for (const agent of roles) {
-      for (const fields of [{}, canonical, { context: "null", options: { context: "null" }, model: "null", workflow: "false" }]) {
+      for (const fields of [{}, { context: "fresh", options: canonicalOptions }, { options: { timeoutMs: 30000 } }]) {
         const input = { agent: ` ${agent} `, task: "Summarize the supplied sources", async: true, ...fields };
         assert.equal(call(input), undefined);
-        assert.deepEqual(native(input), { ok: true, params: { agent, task: input.task, async: true, output: true, ...canonical } });
+        const deadline = fields.options?.timeoutMs ? { timeoutMs: 30000 } : {};
+        assert.deepEqual(native(input), { ok: true, params: { agent, task: input.task, async: true, output: true, ...canonical, ...deadline } });
       }
     }
     // Controls: these are real launch paths without the guard, not merely malformed tool input.
-    for (const input of [{ agent: "worker", task: "null" }, { agent: "fixer" }, { agent: "planner", task: "plan", options: { context: "profile" } }]) {
+    for (const input of [{ agent: "worker", task: "null" }, { agent: "fixer" }, { agent: "planner", task: "plan", context: "fork" }]) {
       assert.equal(native(input).ok, true);
       blocked(input);
     }
-    for (const agent of [undefined, "null", "", " "]) {
-      const unnamed = { agent, task: "Summarize the supplied sources", options: { context: "fresh" } };
+    for (const agent of [undefined, "", " "]) {
+      const unnamed = { agent, task: "Summarize the supplied sources", context: "fresh" };
       assert.equal(call(unnamed), undefined);
       assert.match(native(unnamed).error, /requires agent to be a non-empty string/);
     }
-    assert.throws(() => flatten({ task: "Summarize", options: { agent: "worker" } }), /'agent' is a top-level field/);
+    assert.throws(() => native({ task: "Summarize", options: { agent: "worker" } }), /unknown options key 'agent'/);
     const { buildStructuredWorkflowScript } = await import(join(plugin, "src/workflows/structured-workflow-scripts.js"));
     for (const [kind, steps] of [["tasks", [{ task: "read" }]], ["chain", [{ parallel: [{ task: "read" }] }]]]) {
       assert.throws(() => buildStructuredWorkflowScript(kind, steps), /agent must be a non-empty string/);
     }
-    const resume = { action: "resume", id: "legacy-run", message: "continue" };
-    assert.equal(call(resume), undefined);
-    assert.deepEqual(native(resume), { ok: true, params: resume });
+    const resume = { id: "legacy-run", message: "continue" };
+    assert.equal(call(resume, "subagent_resume"), undefined);
+    assert.throws(() => native({ action: "resume", ...resume }), /action was replaced/);
+    assert.deepEqual(native(resume, "subagent_resume"), { ok: true, params: { action: "resume", ...resume } });
   } finally { hook.deregister(); }
 });

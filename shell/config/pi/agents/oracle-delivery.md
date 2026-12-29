@@ -7,8 +7,6 @@ acceptanceRole: read-only
 async: true
 model: gpt-6.2-sol
 thinking: xhigh
-advertise: false
-defaultContext: fresh
 systemPromptMode: replace
 inheritProjectContext: false
 inheritGlobalContext: false

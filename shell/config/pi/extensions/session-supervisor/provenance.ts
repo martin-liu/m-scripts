@@ -16,7 +16,6 @@ import {
   MAX_RESULT_ARTIFACT_BYTES,
   PROVENANCE_CUSTOM_TYPE,
   REQUEST_GENERATION_CUSTOM_TYPE,
-  START_FORM_EVENTS,
 } from "./protocol.ts";
 import { sessionUuid } from "./ids.ts";
 import { messageText } from "./marker.ts";
@@ -77,7 +76,6 @@ export function readObservedRunEvidence(
   const resultPath = step.transcriptPath;
   return { asyncDir, completed: true, resultPath, result: terminalReply(readTail(resultPath), runId, role) };
 }
-
 
 /** The in-memory provenance index, keyed by exact run id. */
 export type ProvenanceIndex = Map<string, ProvenanceRecord>;
@@ -250,23 +248,4 @@ export function provenanceBelongsToCurrentGeneration(
   if (latestGeneration === null || record.requestEpoch !== latestGeneration) return false;
   const recordLineage = typeof record.lineage === "string" ? record.lineage : "";
   return currentLineage === undefined || recordLineage === currentLineage;
-}
-
-/**
- * R6-5: the request generation is only a corroboration aid; see
- * `provenanceBelongsToCurrentGeneration` for the admissibility rule.
- *
- * The model-supplied half of `STATUS:WAIT subagent <run-id> <event>`.
- *
- * The event token states what the model EXPECTS to wake it. For a start form it
- * is terminal completion; for a form it labels as terminal it is the terminal
- * transition itself.
- */
-export function waitEventIsTerminal(event: string): boolean {
-  return /^(complete|completed|finished|done|stopped|terminal)\b/i.test(event.trim());
-}
-
-/** True when the WAIT event token is a start form the START event already met. */
-export function waitEventIsStartForm(event: string): boolean {
-  return START_FORM_EVENTS.has(event.trim().toLowerCase().split(/\s+/)[0] ?? "");
 }

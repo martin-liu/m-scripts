@@ -13,11 +13,7 @@
   ],
   "subagents": {
     "disableBuiltins": true,
-    "agentOverrides": {
-      "fixer": {
-        "advertise": false
-      }
-    }
+    "agentOverrides": {}
   },
   "theme": "dracula",
   "retry": {

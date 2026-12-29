@@ -83,22 +83,6 @@ export const OSC_NOTIFY_UNVERIFIED_WAIT =
 export const OSC_NOTIFY_UNVERIFIED_ESCALATION =
   "\x1b]777;notify;Pi;Unverified user escalation - no confirmed user dependency\x07";
 
-/**
- * Replace every character that could break out of an OSC 777 payload.
- *
- * The OSC 777 sequence is `ESC ] 777 ; notify ; <text> BEL`. `<text>` is
- * terminated ONLY by BEL (`\x07`), so any control byte (BEL, ESC, CR, LF, ...)
- * or non-ASCII byte inside model-authored text could terminate the sequence early
- * and let the model inject terminal control. The task id is model-chosen
- * (`parseTaskAdd` accepts any nonempty trimmed string), so it MUST be sanitized
- * before it reaches an escape sequence: keep printable ASCII (`\x20`-`\x7e`),
- * replace everything else with `?`. Printable ASCII cannot terminate the
- * sequence and cannot begin a new escape.
- */
-export function sanitizeOscField(value: string): string {
-  return value.replace(/[^\x20-\x7e]/g, "?");
-}
-
 /** Overall bound on one unanswered child-status query, including bridge-startup retries. */
 export const WAIT_VERIFICATION_MS = 1000;
 
@@ -138,7 +122,6 @@ export const WAIT_RECHECK_MS = 60_000;
  * knows and never launches, resumes, or cancels a run.
  */
 export const SUBAGENT_RPC_REQUEST_TOPIC = "subagents:rpc:v1:request";
-export const SUBAGENT_RPC_READY_TOPIC = "subagents:rpc:v1:ready";
 export const SUBAGENT_RPC_REPLY_PREFIX = "subagents:rpc:v1:reply:";
 export const SUBAGENT_RPC_VERSION = 1;
 
@@ -322,7 +305,6 @@ export interface SupervisorApi {
   setActiveTools?: (names: string[]) => void;
 }
 
-
 // --- Scheduled tasks (FEATURE 3) -----------------------------------------
 //
 // A session-local, REMINDER-ONLY scheduler. The model creates reminders through
@@ -394,12 +376,6 @@ export interface SupervisorEventBus {
   off?: (topic: string, listener: (event: unknown) => void) => void;
   removeListener?: (topic: string, listener: (event: unknown) => void) => void;
 }
-
-/**
- * Tokens accepted as the terminal transition of a start form, so a model that
- * binds a completion event (rather than a status) is still self-describing.
- */
-export const START_FORM_EVENTS = new Set(["started", "start", "launched", "running", "queued"]);
 
 /** Cap on a bounded completion artifact, so one huge log cannot wedge a settle. */
 export const MAX_RESULT_ARTIFACT_BYTES = 2 * 1024 * 1024;

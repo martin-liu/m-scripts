@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, dirname } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as streams from "../shell/config/pi/extensions/streams/role.ts";
 
 const tsPath = fileURLToPath(
   new URL("../shell/config/pi/extensions/session-supervisor.ts", import.meta.url),
@@ -192,8 +193,10 @@ const zellijCalls = (pi) => callsFor(pi, "zellij");
 function captureStdout(write) {
   const original = process.stdout.write.bind(process.stdout);
   const chunks = [];
-  process.stdout.write = (chunk) => {
-    chunks.push(String(chunk));
+  process.stdout.write = (chunk, ...args) => {
+    // Node's test runner sends binary reporter frames on stdout, including during async fixtures.
+    if (typeof chunk !== "string") return original(chunk, ...args);
+    chunks.push(chunk);
     if (write) return write(chunk);
     return original(chunk);
   };
@@ -554,6 +557,7 @@ test("xdev waits for native writer exit and explicit integration, dispatches one
   await h.boundary(); assert.equal(h.spawns.length, 1); assert.equal(h.state().outcome, "active");
   const req = h.spawns[0], packet = JSON.parse(req.params.task), bind = packet.binding;
   assert.equal(req.params.agent, "oracle-delivery"); assert.equal(dirname(req.params.cwd), join(h.store, ".review"));
+  assert.equal(req.params.context, "fresh"); assert.equal(req.params.agentScope, "user");
   assert.match(req.params.cwd.slice(dirname(req.params.cwd).length + 1), /^[a-f0-9]{64}$/); assert.deepEqual(readdirSync(req.params.cwd), []);
   assert.deepEqual(req.params.agentContract, { version: 1 }); assert.deepEqual(req.params.intercomBridge, { mode: "off" });
   assert.doesNotMatch(req.params.task, /Producer's private opinions|Worker says PASS/);
@@ -6432,7 +6436,7 @@ function fakeClockHarness({ runId = "oracle-1", states = () => "running", entrie
   const bus = deferReplies
     ? {
         ...withEnvelope,
-        // Track reply subscriptions so a held reply can be delivered later.
+        // Stream reply subscriptions so a held reply can be delivered later.
         on(topic, listener) {
           // Delegate to the base bus FIRST and keep whatever disposer it returns:
           // the counter below must be driven by the SAME registration the
@@ -6672,7 +6676,7 @@ test("child external label: a blocking ask is ready work; a genuine external out
   const ask = blockingAsk("scope", { runId: reviewRun });
   const draft = await handlerFor(h.pi, "agent_before_settle")(boundaryEvent([ask, last]), ctx);
   assert.equal(draft?.continue, true);
-  assert.match(draftText(h, draft), /subagent_supervisor.*"scope"/s);
+  assert.match(draftText(h, draft), /subagent_reply.*"scope"/s);
   assert.deepEqual(h.bus.rpcRequests, []);
   h.pi.emit("message_start", { message: supervisorReply("scope", reviewRun) }, ctx);
   const outage = assistant("STATUS:BLOCKED external owner=oracle-cloud Registry unavailable until the service is restored.");
@@ -6794,11 +6798,11 @@ test("child wake: a blocking ask owns parent work until its exact successful rep
   const owed = async () => {
     const draft = await before();
     assert.equal(draft?.continue, true, "neither the blocked child nor a sibling may park the parent");
-    assert.match(draftText(h, draft), /subagent_supervisor.*replyTo/s);
+    assert.match(draftText(h, draft), /subagent_reply.*replyTo/s);
   };
   await owed();
   h.pi.emit("agent_settled", settleEvent(), ctx);
-  assert.match(h.pi.userMessages[0]?.text ?? "", /subagent_supervisor.*replyTo/s);
+  assert.match(h.pi.userMessages[0]?.text ?? "", /subagent_reply.*replyTo/s);
   h.pi.emit("message_start", { message: { role: "custom", ...h.pi.userMessages[0].message } }, ctx);
   assert.deepEqual(h.bus.rpcRequests, []);
   messages.push(assistant(DONE)); // a declared finish does not answer a still-live request
@@ -6816,6 +6820,24 @@ test("child wake: a blocking ask owns parent work until its exact successful rep
   assert.equal(await before(), undefined, "both exact replies restore ordinary child wait ownership");
   h.pi.emit("agent_settled", settleEvent(), ctx);
   assert.equal(h.bus.rpcRequests.at(-1)?.params.runId, "oracle-1");
+});
+
+test("child wake: 0.91 management receipts require the exact successful subagent_reply call", async () => {
+  const h = fakeClockHarness({ canSend: true }), { pi, ctx } = h;
+  h.observeStart("oracle-1");
+  const ask = blockingAsk("scope"), result = { role: "toolResult", toolName: "subagent_reply", isError: false,
+    details: { mode: "management", results: [] }, content: [{ type: "text", text: "Replied to supervisor request scope." }] };
+  const before = () => handlerFor(pi, "agent_before_settle")(boundaryEvent([ask, assistant(DONE)]), ctx);
+  pi.emit("message_start", { message: ask }, ctx);
+  pi.emit("tool_execution_start", { toolName: "subagent_reply", toolCallId: "reply", args: { replyTo: "scope", message: "Fixture." } }, ctx);
+  pi.emit("message_start", { message: { ...result, toolCallId: "wrong" } }, ctx);
+  assert.match(draftText(h, await before()), /subagent_reply.*replyTo: "scope"/);
+  pi.emit("message_start", { message: { ...result, toolCallId: "reply", isError: true } }, ctx);
+  pi.emit("message_start", { message: { ...result, toolCallId: "filtered", toolName: "subagent_status", content: [] } }, ctx);
+  assert.match(draftText(h, await before()), /subagent_status\(\{\}\)/, "a failed reply and filtered status cannot prove withdrawal");
+  pi.emit("tool_execution_start", { toolName: "subagent_reply", toolCallId: "retry", args: { replyTo: "scope", message: "Fixture." } }, ctx);
+  pi.emit("message_start", { message: { ...result, toolCallId: "retry" } }, ctx);
+  assert.equal(await before(), undefined);
 });
 
 test("child wake: progress, a quoted request and an old objective's ask cannot require a reply", async () => {
@@ -6896,7 +6918,7 @@ test("child wake: native pending evidence closes a withdrawn ask without hiding 
   deliver({ role: "toolResult", toolName: "subagent_supervisor", toolCallId: "refusal", isError: true, content: [{ type: "text", text: "No pending supervisor request found." }] });
   assert.match(draftText(h, await before()), /replyTo: "new"/, "an uncertain refusal does not starve the new ask");
   deliver(supervisorReply("new"));
-  assert.match(draftText(h, await before()), /action: "pending"/, "failed reply does not mean the child was answered");
+  assert.match(draftText(h, await before()), /subagent_status\(\{\}\)/, "failed reply does not mean the child was answered");
   deliver(pending(["third"]));
   assert.match(draftText(h, await before()), /replyTo: "third"/);
   // An earlier list can remain in the projection. Re-scanning it must not undo current evidence.
@@ -7109,7 +7131,7 @@ test("child wake: reload keeps an unanswered ask runnable but cannot undo a jour
       assert.deepEqual(h.pi.userMessages, []);
       assert.equal(h.bus.rpcRequests.length, 1, "the obsolete projected ask cannot undo the journaled answer");
     } else {
-      assert.match(h.pi.userMessages[0]?.text ?? "", /subagent_supervisor.*replyTo: "ask"/s);
+      assert.match(h.pi.userMessages[0]?.text ?? "", /subagent_reply.*replyTo: "ask"/s);
       assert.deepEqual(h.bus.rpcRequests, []);
     }
     h.pi.emit("session_shutdown", {}, ctx);
@@ -11984,7 +12006,7 @@ const snapshotKey = (sessionId) => createHash("sha256").update(sessionId, "utf8"
  * appending a delivered message to a per-session session JSONL so the transcript
  * reconciliation can correlate it. `dispose()` releases ownership and timers.
  */
-function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming = false, events, readFile } = {}) {
+function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming = false, events, readFile, PI_MAX_CONTINUATIONS } = {}) {
   let now = 1_000_000;
   let seq = 0;
   const timers = [];
@@ -12043,6 +12065,7 @@ function feature3Harness({ sessionId = PARENT_UUID, tasksDir = null, streaming =
   };
   mod.registerSessionSupervisor(pi, {
     tasksDir: baseDir,
+    PI_MAX_CONTINUATIONS,
     readFile,
     now: () => now,
     schedule: (run, ms) => {
@@ -12190,6 +12213,672 @@ const transcriptRow = (role, text) => ({
 
 /** Schedule a reminder through the real `schedule_task` tool. */
 const schedule = (h, args) => h.runTool("schedule_task", args);
+
+function streamHarness(t, isPM = true, options = {}) {
+  const h = feature3Harness({ events: makeBus(), ...options });
+  t.after(h.dispose);
+  t.after(captureStdout(() => true).restore);
+  const ctx = h.ctxFor(PARENT_UUID), manager = ctx.sessionManager, messages = [];
+  const { pi } = h;
+  manager.getSessionFile = () => ctx.sessionFile;
+  manager.getBranch = () => pi.entries.map(e => ({ type: "custom", ...e }));
+  manager.buildSessionProjection = () => ({ messages });
+  pi.emit("session_start", { reason: "startup" }, ctx);
+  streams.streamRoles.set(manager, { role: isPM ? "pm" : "stream", menu: false });
+  const request = () => streams.streamRequests.get(manager)();
+  const deliver = (customType, details) => {
+    const message = { role: "custom", customType, details };
+    pi.emit("before_agent_start", { messageType: "custom", message }, ctx);
+    if (customType === streams.DISPATCH) streams.streamStarts.get(manager)(); // bus committed the native start
+    pi.emit("message_start", { message }, ctx);
+    messages.push(message);
+    pi.entries.push({ type: "custom_message", ...message });
+  };
+  const before = text => {
+    messages.push(assistant(text));
+    return handlerFor(pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+  };
+  const settle = (event = {}) => handlerFor(pi, "agent_settled")(event, ctx);
+  return { ...h, ctx, manager, messages, request, deliver, before, settle };
+}
+
+test("stream: a dispatch message without a committed start cannot clear a stream interruption", t => {
+  const h = streamHarness(t, false), { ctx, pi } = h;
+  const details = { session: ctx.sessionFile };
+  h.deliver(streams.DISPATCH, details);
+  h.settle({ aborted: true });
+  const stopped = h.request();
+  assert.equal(stopped.active, false);
+  const message = { role: "custom", customType: streams.DISPATCH, details };
+  pi.emit("before_agent_start", { messageType: "custom", message }, ctx);
+  pi.emit("message_start", { message }, ctx);
+  assert.deepEqual(h.request(), stopped);
+  h.deliver(streams.DISPATCH, details);
+  assert.equal(h.request().active, true);
+  assert.notEqual(h.request().request, stopped.request);
+});
+
+test("stream Oracle proof requires a completed native reply from the current stream request", t => {
+  const dir = makeAsyncDir({ dir: "/async/check", result: "Independent verdict" });
+  const h = streamHarness(t, false, { readFile: dir.readFile });
+  const witness = streams.streamOracle.get(h.manager);
+  const dispatch = () => h.deliver(streams.DISPATCH, { session: h.ctx.sessionFile });
+  const start = (agent, sessionFile) => h.pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, {
+    type: "subagent:async-started", version: 1, runId: "check", agent, sessionFile, asyncDir: dir.dir,
+  });
+  dispatch(); start("worker", h.ctx.sessionFile); assert.equal(witness(), undefined);
+  dispatch(); start("oracle", OTHER_SESSION); assert.equal(witness(), undefined);
+  dispatch(); start("oracle", h.ctx.sessionFile);
+  dir.files.set(dir.transcriptPath, dir.initial); assert.equal(witness(), undefined);
+  dir.files.set(dir.transcriptPath, dir.initial + dir.reply); assert.equal(witness(), "check");
+  h.before("STATUS:DONE"); h.settle(); assert.equal(witness(), "check");
+  streams.streamRoles.set(h.manager, { role: "pm", menu: false }); assert.equal(witness(), undefined);
+  streams.streamRoles.set(h.manager, { role: "stream", menu: false });
+  dispatch(); assert.equal(witness(), undefined);
+});
+
+const goalText = "Ship  the fixture.\nNo deployment.";
+function pmHarness(t, options) {
+  const h = streamHarness(t, true, options), { ctx, manager, pi } = h;
+  const retired = [], notices = [];
+  ctx.hasPendingMessages = () => false;
+  ctx.abort = () => notices.push("abort");
+  ctx.ui = { notify: message => notices.push(message) };
+  pi.getActiveTools = () => ["read"]; pi.setActiveTools = () => {};
+  const controls = {
+    retire: reason => retired.push({ reason, request: h.request().request }),
+  };
+  streams.streamControls.set(manager, controls);
+  const start = () => {
+    handshake(pi, { ctx, text: goalText });
+    pi.entries.push({ type: "message", message: user(goalText) });
+    h.messages.push(user(goalText));
+    return h.request();
+  };
+  return { ...h, retired, notices, controls, start };
+}
+
+for (const source of ["interactive", "rpc"]) test(`paused project: a plain ${source} message retires old wakes and resumes without inheriting grants`, async t => {
+  const h = pmHarness(t), { pi, ctx, manager } = h, prior = h.start().request;
+  h.controls.canResume = () => true;
+  const resumed = []; h.controls.resume = (...args) => resumed.push(args);
+  const heard = []; h.controls.hear = text => heard.push(text);
+  pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { id: "oracle-1", agent: "oracle", sessionId: ctx.sessionFile });
+  await schedule(h, { id: "old", prompt: "old generation", delayMs: 40, waitForResult: true });
+  pi.events.emit(mod.OBSERVED_RUN_TERMINAL_TOPIC, { runId: "oracle-1", status: "stopped" });
+  h.before("", { outcome: "aborted" }); await h.settle({ aborted: true });
+  assert.deepEqual(h.retired, [{ reason: "stopped", request: prior }]);
+  h.controls.project = () => ({ request: prior, suspended: true });
+  const text = "API available.\nContinue.", images = [{ type: "image" }];
+  assert.equal(slashInput(h, text, { source: "extension" })?.action, "transform"); assert.deepEqual(resumed, []);
+  assert.equal(slashInput(h, text, { source, streamingBehavior: "steer" }).action, "handled"); assert.deepEqual(heard, [text]);
+  const input = slashInput(h, text, { source, images });
+  assert.equal(input.action, "transform"); assert.deepEqual(input.images, images);
+  pi.emit("before_agent_start", { messageType: "user", prompt: text, images: input.images }, ctx);
+  pi.emit("message_start", { message: user(text) }, ctx);
+  const fresh = h.request();
+  assert.equal(fresh.active, true); assert.notEqual(fresh.request, prior); assert.deepEqual(resumed, [[prior, fresh.request, text]]);
+  const completion = { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } };
+  for (const stale of [completion, blockingAsk("question")]) assert.equal(streams.streamContinuations.get(manager)(stale), false);
+  h.advance(120_000); assert.equal(h.attempts(), 0);
+});
+
+test("paused project: a changed delivery or unproven writer cannot resume it", async t => {
+  const h = pmHarness(t), { pi, ctx } = h, prior = h.start().request;
+  await h.settle({ aborted: true });
+  h.controls.project = () => ({ request: prior, suspended: true });
+  h.controls.canResume = () => true; h.controls.resume = assert.fail;
+  const heard = []; h.controls.hear = text => heard.push(text);
+  const text = "Continue.", { images } = slashInput(h, text);
+  pi.emit("before_agent_start", { messageType: "user", prompt: text, images }, ctx);
+  pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { id: "writer", agent: "worker", sessionId: ctx.sessionFile });
+  pi.emit("message_start", { message: user(text) }, ctx);
+  assert.equal(h.notices.at(-1), "abort");
+  assert.equal(slashInput(h, text).action, "handled"); assert.deepEqual(heard, [text]);
+});
+
+for (const fault of ["lost token", "prompt", "delivered", "owner", "session", "pending", "no start", "lost generation", "failed resume"]) {
+  test(`paused project: fail closed on invalid delivery (${fault})`, async t => {
+    const h = pmHarness(t), { pi, ctx, manager } = h, prior = h.start().request, resumed = [];
+    await h.settle({ aborted: true });
+    Object.assign(h.controls, { project: () => ({ request: prior, suspended: true }), canResume: () => true, hear() {},
+      resume: () => { if (fault === "failed resume") throw Error("no anchor"); resumed.push(1); } });
+    const text = "Continue.", { action, images } = slashInput(h, text);
+    assert.equal(action, "transform");
+    if (fault !== "no start") pi.emit("before_agent_start", { messageType: "user", prompt: fault === "prompt" ? `${text}!` : text,
+      images: fault === "lost token" ? [] : images }, ctx);
+    if (fault === "owner") streams.streamControls.set(manager, { ...h.controls });
+    if (fault === "session") manager.getSessionFile = () => `${ctx.sessionFile}.other`;
+    if (fault === "pending") ctx.hasPendingMessages = () => true;
+    if (fault === "lost generation") pi.appendEntry = () => {};
+    pi.emit("message_start", { message: user(fault === "delivered" ? `${text} ` : text) }, ctx);
+    assert.deepEqual(resumed, [], fault); assert.equal(h.notices.at(-1), "abort", fault);
+    assert.equal(h.request().active, false, fault);
+  });
+}
+
+for (const end of ["done", "blocked", "error", "stop", "replacement", "tree", "quit"]) {
+  test(`PM project: retire the original goal exactly once on ${end}`, async t => {
+    const h = pmHarness(t), { ctx, pi } = h;
+    const { active, request } = h.start();
+    assert.equal(active, true);
+    assert.ok(h.before(BLOCKED)?.continue, "unsupported BLOCKED must be repaired, not retired");
+    assert.deepEqual(h.retired, []);
+    if (end === "done" || end === "blocked") {
+      h.before(end === "done" ? DONE : "STATUS:BLOCKED external owner=vendor Awaiting release.");
+      await h.settle();
+    } else if (end === "error") {
+      h.messages.push({ ...assistant(""), stopReason: "error" });
+      await h.settle();
+    } else if (end === "stop") {
+      h.before("Interrupted"); await h.settle({ aborted: true });
+    } else if (end === "replacement") handshake(pi, { ctx, text: "new task" });
+    else if (end === "tree") pi.emit("session_tree", {}, ctx);
+    else pi.emit("session_shutdown", { reason: "quit" }, ctx);
+    assert.deepEqual(h.retired.map(r => r.request), [request], end);
+  });
+}
+
+test("PM project: only a genuine user message clears an unverified project hold", t => {
+  const h = pmHarness(t), { pi, ctx } = h, cleared = [];
+  h.controls.replaceHuman = () => cleared.push(1);
+  for (const [source, count] of [["extension", 0], [undefined, 0], ["interactive", 1], ["rpc", 2]]) {
+    const { images } = slashInput(h, "start fresh", { source }) ?? {};
+    pi.emit("before_agent_start", { messageType: "user", prompt: "start fresh", images }, ctx);
+    pi.emit("message_start", { message: user("start fresh") }, ctx);
+    assert.equal(cleared.length, count, source);
+  }
+});
+
+for (const reload of [false, true]) test(`PM project: a failed progress chat keeps the original scheduled wake, reload=${reload}`, async t => {
+  const h = pmHarness(t), { ctx, pi, manager } = h, current = h.start();
+  await schedule(h, { id: "build", prompt: "Check build.", delayMs: 100, waitForResult: true });
+  h.before("Check booked."); await h.settle();
+  h.deliver(streams.CHAT, { session: ctx.sessionFile, request: current.request });
+  h.messages.push({ ...assistant(""), stopReason: "error" });
+  await handlerFor(pi, "agent_before_settle")(boundaryEvent(h.messages, { outcome: "failed" }), ctx);
+  await h.settle();
+  if (reload) {
+    pi.emit("session_shutdown", { reason: "reload" }, ctx);
+    pi.emit("session_start", { reason: "reload" }, ctx);
+  }
+  assert.deepEqual(h.request(), current);
+  assert.equal(streams.streamWaitInfo.get(manager)()?.kind, "scheduled");
+  h.advance(100); assert.equal(h.attempts(), 1);
+});
+
+test("PM project: passive summaries and reload do not retire the live goal", async t => {
+  const h = pmHarness(t), { ctx, pi, manager } = h, current = h.start();
+  for (const text of [DONE, "STATUS:BLOCKED external owner=vendor Awaiting release."]) {
+    h.deliver(streams.UPDATES, { session: ctx.sessionFile });
+    h.before(text); await h.settle();
+    assert.deepEqual(h.request(), current);
+  }
+  h.deliver(streams.UPDATES, { session: ctx.sessionFile });
+  h.messages.push({ ...assistant(""), stopReason: "error" });
+  await h.settle();
+  assert.deepEqual(h.request(), current);
+  pi.emit("session_shutdown", { reason: "reload" }, ctx);
+  assert.equal(streams.streamWaitInfo.has(manager), false);
+  pi.emit("session_start", { reason: "reload" }, ctx);
+  assert.deepEqual(h.request(), current);
+  assert.deepEqual(h.retired, []);
+  h.deliver(streams.UPDATES, { session: ctx.sessionFile, request: current.request });
+  h.before(DONE); await h.settle();
+  assert.deepEqual(h.retired.map(r => r.request), [current.request]);
+});
+
+test("peer facts: only a bound question parks the stream; a matching answer keeps its request", async t => {
+  const h = streamHarness(t, false), { manager, ctx } = h;
+  h.deliver(streams.DISPATCH, { session: ctx.sessionFile });
+  const scope = h.request();
+  streams.streamWaits.set(manager, () => true);
+  assert.equal(h.before("No PM wait on a stream.")?.continue, true);
+  streams.streamWaits.set(manager, id => id === scope.request && "question");
+  assert.equal(h.before("Waiting for the schema."), undefined); await h.settle();
+  assert.equal(h.attempts(), 0); assert.deepEqual(h.request(), scope);
+  streams.streamAnswers.set(manager, "delivery"); streams.streamWaits.delete(manager);
+  h.deliver(streams.ANSWER, { token: "delivery" });
+  assert.equal(h.before("Verify next.")?.continue, true); assert.deepEqual(h.request(), scope);
+});
+
+for (const pm of [true, false]) test(`peer facts: passive replies cannot close or repair a request, pm=${pm}`, async t => {
+  const h = streamHarness(t, pm), { manager, pi, ctx } = h;
+  if (pm) handshake(pi, { ctx }); else h.deliver(streams.DISPATCH, { session: ctx.sessionFile });
+  const scope = h.request(); streams.streamAnswers.set(manager, "delivery");
+  for (const text of ["STATUS:DONE", "STATUS:BLOCKED user oracle=none dependency=none invented", "No answer"]) {
+    h.deliver(streams.QUESTION, { token: "delivery" });
+    assert.equal(h.before(text), undefined); await h.settle({ aborted: text === "No answer" });
+    assert.deepEqual(h.request(), scope); assert.equal(h.attempts(), 0);
+  }
+  h.deliver(streams.QUESTION, { token: "wrong", request: scope.request });
+  assert.equal(h.before("No live binding.")?.continue, true);
+  h.settle({ aborted: true }); assert.equal(streams.streamCanAsk.get(manager)(), false);
+  assert.equal(h.request().active, false);
+});
+
+test("stream: a selected PM wait parks both hooks without blocking the inbox; current updates resume or repark", async t => {
+  const h = streamHarness(t), { pi, ctx, manager } = h;
+  assert.equal(h.request().active, false, "startup is not a delivered objective");
+  handshake(pi, { ctx });
+  const { request, active } = h.request();
+  assert.equal(active, true);
+  assert.equal(h.before("Unfinished without a selected wait.")?.continue, true);
+  let waiting = true;
+  streams.streamWaits.set(manager, id => waiting && id === request);
+  const current = { request, session: ctx.sessionFile };
+  for (const update of [false, true]) {
+    if (update) h.deliver(streams.UPDATES, current);
+    assert.equal(h.before("Waiting for one more result."), undefined);
+    await h.settle();
+    assert.equal(h.attempts(), 0);
+    assert.equal(streams.streamHolds.get(manager)(), undefined);
+  }
+  assert.equal(h.before(CONTINUE)?.continue, true);
+  assert.equal(h.before("STATUS:BLOCKED user oracle=missing dependency=missing Need authorization.")?.entries.at(-1).customType, mod.REPAIR_CUSTOM_TYPE);
+  waiting = false;
+  h.deliver(streams.UPDATES, current);
+  const bridge = h.before("I have one more check to run.");
+  assert.equal(bridge?.continue, true);
+  assert.equal(bridge.entries.at(-1).details.request, request);
+  assert.match(bridge.entries.at(-1).content, /Reconcile outstanding runs and partial work first/);
+  await h.settle();
+  assert.equal(h.attempts(), 1, "an actual idle settlement can nudge instead");
+  assert.equal(h.injected[0], mod.IDLE_CONTINUE_PROMPT);
+});
+
+function assertPMAction(text) {
+  assert.doesNotMatch(text, /Reconcile outstanding runs and partial work first|Check original receipts, then/);
+  assert.equal(text.match(/advance independent ready work/gi)?.length, 1);
+  assert.match(text, /missing prerequisite.*obtain.*now.*not a recap/i);
+  assert.match(text, /ownership.*receipts.*partial work/);
+  assert.match(text, /not proof a writer stopped.*non-idempotent/);
+  assert.match(text, /existing request[\s\S]*STATUS:DONE.*STATUS:BLOCKED[\s\S]*user abort.*NO new authorization/);
+}
+
+for (const commit of [false, true])
+  test(`stream: a discarded PM draft can fall back at settlement; a projected correction counts once, commit=${commit}`, async t => {
+    const h = pmHarness(t), { pi, ctx, messages } = h;
+    h.start(); h.controls.progress = () => "pm-only";
+    const draft = h.before(CONTINUE).entries.at(-1);
+    assertPMAction(draft.content);
+    if (commit) {
+      pi.entries.push(draft); messages.push({ role: "custom", ...draft });
+      pi.emit("context", { messages }, ctx);
+      assert.equal(h.before("No new facts."), undefined);
+    }
+    await h.settle();
+    assert.equal(h.attempts(), commit ? 0 : 1);
+    if (!commit) assertPMAction(h.injected[0]);
+    assert.equal(h.request().active, true);
+  });
+
+for (const fault of ["missing", "failed", "mixed", "unbound"]) test(`stream: ${fault} tool batches cannot certify quiet polling`, t => {
+  const h = pmHarness(t), { manager, messages, pi, ctx } = h, { request } = h.start();
+  if (fault !== "unbound") h.controls.progress = () => "project";
+  streams.streamParks.set(manager, { request, call: "last", quiet: "project" });
+  const first = fault === "mixed" ? "stream_result" : "stream_status";
+  messages.push({ role: "assistant", stopReason: "toolUse", content: [
+    { type: "toolCall", name: first, id: "first" }, { type: "toolCall", name: "stream_status", id: "last" }] });
+  if (fault !== "missing") messages.push({ role: "toolResult", toolName: first, toolCallId: "first", isError: fault === "failed" });
+  messages.push({ role: "toolResult", toolName: "stream_status", toolCallId: "last", isError: false });
+  handlerFor(pi, "agent_before_settle")(boundaryEvent(messages), ctx); h.settle();
+  assert.deepEqual(h.retired, [{ reason: "failed", request }]); assert.equal(h.attempts(), 0);
+});
+
+test("stream: a late project ticket cannot abort a replacement or consume its own wake", t => {
+  const h = pmHarness(t), { pi, manager, ctx } = h;
+  let key = "first";
+  h.controls.progress = () => key;
+  const scan = () => streams.streamRechecks.get(manager)(h.request().request, key, 300_000, false);
+  h.start(); scan();
+  const stale = { role: "custom", ...h.nativeMessages.get(h.injected[0]) };
+  h.advance(120_000);
+  pi.emit("before_agent_start", { messageType: "custom", message: stale }, ctx);
+  pi.emit("message_start", { message: stale }, ctx);
+  assert.deepEqual(h.notices, ["abort"]); h.settle({ aborted: true });
+  scan(); assert.equal(h.attempts(), 1);
+  handshake(pi, { ctx, text: "new objective" }); key = "second";
+  const active = h.request(); scan();
+  const fresh = { role: "custom", ...h.nativeMessages.get(h.injected[1]) };
+  pi.emit("message_start", { message: stale }, ctx); // queued behind unrelated work, not its trigger
+  assert.deepEqual(h.notices, ["abort"]);
+  assert.equal(streams.streamHolds.get(manager)(), "child or continuation");
+  const visible = () => pi.emit("context", { messages: [stale, fresh] }, ctx)[0].messages;
+  assert.deepEqual(visible(), [], "even a matching journal entry is not a live receipt");
+  pi.emit("message_start", { message: fresh }, ctx); key = "changed during work";
+  assert.deepEqual(visible().map(m => m.content), [fresh.details.prompt]);
+  assert.equal(streams.streamHolds.get(manager)(), undefined);
+  assert.deepEqual(h.request(), active);
+});
+
+test("stream: a repeated unverifiable WAIT cannot bypass the PM correction limit", t => {
+  const h = pmHarness(t), { pi, ctx } = h;
+  h.start(); h.controls.progress = () => "pm-only";
+  for (let i = 0; i < 2; i++) {
+    h.before(WAIT); h.settle(); h.advance(mod.WAIT_VERIFICATION_MS + 1);
+    assert.equal(h.attempts(), 1);
+    assert.match(h.injected[0], /No child wake is confirmed. Do not resubmit or start a competing writer/);
+    assertPMAction(h.injected[0]);
+    if (!i) pi.emit("message_start", { message: { role: "custom", ...h.nativeMessages.get(h.injected[0]) } }, ctx);
+  }
+  assert.equal(h.request().active, true);
+});
+
+test("stream: a new child completion or selected check earns a correction, not a duplicate receipt", async t => {
+  const h = pmHarness(t), { pi, ctx, manager } = h, { request } = h.start();
+  h.controls.progress = () => "pm-only";
+  streams.streamRechecks.get(manager)(request, "pm-only", 300_000, false);
+  pi.emit("message_start", { message: { role: "custom", ...h.nativeMessages.get(h.injected[0]) } }, ctx);
+  assert.equal(h.before(CONTINUE), undefined); await h.settle();
+  pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { id: "oracle-1", agent: "oracle", sessionId: ctx.sessionFile });
+  const completion = { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } };
+  pi.emit("message_start", { message: completion }, ctx);
+  const draft = h.before(CONTINUE)?.entries.at(-1);
+  assert.equal(draft?.customType, mod.BRIDGE_CUSTOM_TYPE);
+  pi.entries.push(draft); h.messages.push({ role: "custom", ...draft }); pi.emit("context", { messages: h.messages }, ctx);
+  pi.emit("message_start", { message: completion }, ctx);
+  assert.equal(h.before(CONTINUE), undefined);
+  await schedule(h, { id: "build", prompt: "Check build.", delayMs: 100, waitForResult: true });
+  h.before("Check booked."); await h.settle(); h.advance(100);
+  const check = { role: "custom", ...h.nativeMessages.get(h.injected[1]) };
+  assert.equal(check.details.kind, "task"); pi.emit("message_start", { message: check }, ctx);
+  assert.equal(h.before(CONTINUE)?.continue, true);
+});
+
+test("stream: continuous silence wakes only the PM at 5/10/20/30/60/120 minutes; progress resets even after reload", async t => {
+  const h = pmHarness(t), { pi, manager, ctx } = h, { request } = h.start();
+  let key = "pm-only", count = 0, waiting = false;
+  h.controls.progress = () => key;
+  streams.streamWaits.set(manager, () => waiting);
+  const scan = ms => streams.streamRechecks.get(manager)(request, key, ms, false);
+  const minute = 60_000;
+  const deliver = () => {
+    const row = JSON.parse(readFileSync(ctx.sessionFile, "utf8").trim().split("\n").at(-1));
+    const message = { ...row, role: "custom" };
+    pi.emit("before_agent_start", { messageType: "custom", message }, ctx);
+    pi.emit("message_start", { message }, ctx);
+    h.messages.push(message);
+    assert.equal(h.before("STATUS:CONTINUE Check the same state."), undefined);
+    h.settle();
+    assert.equal(h.request().active, true);
+  };
+  for (const minutes of [5, 10, 20, 30, 60, 120, 120, 5]) {
+    if (count === 7) key = "new checkpoint";
+    const ms = minutes * minute;
+    h.advance(ms - 1); scan(ms - 1); assert.equal(h.attempts(), count);
+    h.advance(1); waiting = true; scan(ms); waiting = false;
+    pi.emit("session_before_compact", {}, ctx); scan(ms);
+    pi.emit("session_compact_failed", {}, ctx); await h.flushMacrotask();
+    assert.equal(h.attempts(), count);
+    scan(ms); scan(ms); assert.equal(h.attempts(), ++count);
+    assertPMAction(h.injected.at(-1));
+    deliver(); scan(ms); assert.equal(h.attempts(), count);
+    if ([2, 4, 5].includes(count)) {
+      pi.emit("session_shutdown", { reason: "reload" }, ctx);
+      pi.emit("session_start", { reason: "reload" }, ctx);
+      scan(120 * minute); assert.equal(h.attempts(), count);
+    }
+  }
+  assert.equal(h.retired.length, 0);
+});
+
+test("stream: verified indispensable user input suspends; a fabricated escalation cannot retire a live goal", t => {
+  const oracle = makeAsyncDir({ dir: "/async/oracle-1", result: oracleResult() });
+  const h = pmHarness(t, { readFile: oracle.readFile }), { pi, manager, ctx } = h, { request } = h.start();
+  h.controls.progress = () => "contract";
+  const repair = h.before(BLOCKED_USER("missing", "dep-1")).entries.at(-1);
+  assert.equal(repair.customType, mod.REPAIR_CUSTOM_TYPE);
+  assert.doesNotMatch(repair.content, /advance independent ready work/i);
+  assert.equal(h.request().active, true);
+  pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { runId: "oracle-1", agent: "oracle", asyncDir: oracle.dir, sessionFile: ctx.sessionFile });
+  assert.equal(h.before(BLOCKED_USER("oracle-1", "dep-1")), undefined);
+  h.settle(); assert.deepEqual(h.retired, [{ request, reason: "blocked" }]);
+  streams.streamRechecks.get(manager)(request, "contract", 3_600_000, true);
+  assert.equal(h.attempts(), 0);
+});
+
+test("stream: a stranded gap gets one bound wake across receipt timeout and reload, not one per scan", t => {
+  const h = pmHarness(t), { pi, manager, ctx } = h, { request } = h.start();
+  let key;
+  h.controls.progress = () => key;
+  const scan = (gap, id = request) => streams.streamRechecks.get(manager)(id, key = gap, 0, true);
+  let waiting = true;
+  streams.streamWaits.set(manager, () => waiting);
+  scan("gap"); waiting = false;
+  scan("gap", "other"); assert.equal(h.attempts(), 0);
+  scan("gap"); scan("gap"); assert.equal(h.attempts(), 1);
+  assertPMAction(h.injected[0]);
+  h.advance(120_000); scan("gap"); assert.equal(h.attempts(), 1);
+  pi.emit("session_shutdown", { reason: "reload" }, ctx);
+  assert.equal(streams.streamRechecks.has(manager), false);
+  pi.emit("session_start", { reason: "reload" }, ctx);
+  scan("gap"); assert.equal(h.attempts(), 1);
+  scan("new result"); assert.equal(h.attempts(), 2);
+  h.advance(120_000);
+  h.settle({ aborted: true }); scan("late"); assert.equal(h.attempts(), 2);
+});
+
+test("stream: a refused gap wake notifies once without retrying the same work", t => {
+  const h = pmHarness(t), { pi, manager } = h, { request } = h.start();
+  pi.sendUserMessage = () => { throw Error("host refused"); };
+  h.controls.progress = () => "gap";
+  const scan = () => streams.streamRechecks.get(manager)(request, "gap", 3_600_000, true);
+  withPlatform("darwin", () => {
+    scan(); h.advance(120_000); scan();
+    assert.equal(h.attempts(), 1);
+    assert.deepEqual(callsFor(pi, AFPLAY), [AUDIO_CALL]);
+  });
+});
+
+test("stream: stale and passive updates neither resume nor close work, including across a reload", async t => {
+  const h = streamHarness(t), { pi, ctx, manager } = h;
+  handshake(pi, { ctx });
+  const previous = h.request().request;
+  handshake(pi, { ctx, text: "replacement" });
+  const current = h.request(), session = ctx.sessionFile;
+  assert.notEqual(current.request, previous);
+  pi.entries.push({ type: "message", message: user("replacement") });
+  for (const [details, text] of [[{ session, request: previous }, "Old result."], [{ session: session + ".other", request: current.request }, "Wrong session."],
+    [{ session }, DONE], [{ session }, "STATUS:BLOCKED external owner=vendor No release yet."]]) {
+    h.deliver(streams.UPDATES, details);
+    assert.equal(h.before(text), undefined);
+    await h.settle();
+    assert.deepEqual(h.request(), current);
+    assert.equal(h.attempts(), 0);
+  }
+  pi.emit("session_shutdown", { reason: "reload" }, ctx);
+  for (const map of [streams.streamRequests, streams.streamHolds, streams.streamContinuations]) assert.equal(map.has(manager), false);
+  pi.emit("session_start", { reason: "reload" }, ctx);
+  assert.deepEqual(h.request(), current, "a passive BLOCKED is not the original request's stop");
+  const bound = { session, request: current.request };
+  h.deliver(streams.UPDATES, bound);
+  assert.equal(h.before(DONE), undefined);
+  await h.settle();
+  assert.deepEqual(h.request(), { ...current, active: false });
+  h.deliver(streams.UPDATES, bound);
+  assert.equal(h.before("Late result."), undefined);
+  await h.settle();
+  assert.equal(h.attempts(), 0);
+  assert.equal(h.request().active, false);
+  handshake(pi, { ctx });
+  pi.emit("session_tree", {}, ctx);
+  assert.equal(h.request().active, false);
+  handshake(pi, { ctx });
+  await h.settle({ aborted: true });
+  assert.equal(h.request().active, false);
+});
+
+test("stream: a display-only notice is not a turn and cannot hide an unrecorded failure on reload", t => {
+  const h = pmHarness(t), { pi, ctx, manager } = h, current = h.start();
+  const notice = { role: "custom", customType: streams.UPDATES, details: { session: ctx.sessionFile, displayOnly: true } };
+  pi.emit("message_start", { message: notice }, ctx);
+  h.controls.progress = () => "unchanged";
+  streams.streamRechecks.get(manager)(current.request, "unchanged", 300_000, false);
+  assert.equal(h.attempts(), 1, "no phantom summary in progress");
+  // A failed model turn reached the journal before its settlement hook. A notice is not its cause.
+  h.messages.push({ ...assistant(""), stopReason: "error" }, notice);
+  pi.emit("session_shutdown", { reason: "reload" }, ctx);
+  pi.emit("session_start", { reason: "reload" }, ctx);
+  assert.equal(h.request().active, false);
+});
+
+test("stream: a provider failure retires coordination even if a later passive summary covers the failed turn", async t => {
+  const h = streamHarness(t), { pi, ctx } = h;
+  handshake(pi, { ctx });
+  pi.entries.push({ type: "message", message: user("request") });
+  const { request } = h.request();
+  h.messages.push({ ...assistant(""), stopReason: "error" });
+  await h.settle();
+  assert.equal(h.request().active, false);
+  h.deliver(streams.UPDATES, { session: ctx.sessionFile, request });
+  assert.equal(h.before("Late result."), undefined);
+  await h.settle();
+  pi.emit("session_shutdown", { reason: "reload" }, ctx);
+  pi.emit("session_start", { reason: "reload" }, ctx);
+  assert.deepEqual(h.request(), { request, active: false });
+  assert.equal(h.attempts(), 0);
+});
+
+test("stream: sealed xdev settlement waits for the async decision and cannot park on a stream", async t => {
+  const h = gateHarness(t), { ctx, pi } = h, manager = ctx.sessionManager;
+  await h.command("xdev-enroll", h.configFile);
+  await h.send(h.request);
+  const { request, active } = streams.streamRequests.get(manager)();
+  assert.equal(active, false);
+  streams.streamRoles.set(manager, { role: "pm", menu: false });
+  streams.streamWaits.set(manager, () => true);
+  assert.equal((await h.boundary("Need to continue.")).continue, true);
+  const settled = [];
+  streams.streamSettles.set(manager, id => settled.push([id, streams.streamHolds.get(manager)(), pi.userMessages.length]));
+  h.messages.push(assistant(DONE)); // no check receipt: async gate must hold and nudge
+  const result = pi.emit("agent_settled", {}, ctx);
+  assert.deepEqual(settled, []);
+  await Promise.all(result);
+  assert.deepEqual(settled, [[request, "xdev", 1]]);
+});
+
+test("PM questions: a stream hook cannot take a sealed xdev boundary", async t => {
+  const h = gateHarness(t), manager = h.ctx.sessionManager;
+  await h.command("xdev-enroll", h.configFile); await h.send(h.request);
+  streams.streamRoles.set(manager, { role: "stream", menu: false });
+  let probes = 0;
+  streams.streamHandbacks.set(manager, () => { probes++; return true; });
+  assert.equal((await h.boundary("Waiting for scope.")).continue, true);
+  await Promise.all(h.pi.emit("agent_settled", {}, h.ctx));
+  assert.equal(probes, 0); assert.equal(streams.streamHolds.get(manager)(), "xdev");
+});
+
+test("stream: stream settlement observes a queued continuation, a scheduled check and a terminal answer exactly once each", async t => {
+  const h = streamHarness(t, false), { manager, ctx, pi } = h;
+  const seen = [];
+  streams.streamSettles.set(manager, id => seen.push([id, streams.streamHolds.get(manager)(), h.attempts()]));
+  h.deliver(streams.DISPATCH, { session: ctx.sessionFile });
+  const { request, active } = h.request();
+  assert.equal(active, true);
+  const valid = streams.streamContinuations.get(manager);
+  const bridge = h.before("Next step.").entries.at(-1);
+  assert.equal(valid({ ...bridge, role: "custom" }), true);
+  assert.deepEqual(seen, [], "a proposed bridge is not a settlement");
+  await h.settle();
+  assert.deepEqual(seen, [[request, "child or continuation", 1]]);
+  const idle = { role: "custom", ...h.nativeMessages.get(h.injected[0]) };
+  assert.equal(valid(idle), true);
+  assert.equal(valid({ ...idle, customType: "session-supervisor:reminder:v1" }), false);
+  assert.equal(valid({ ...idle, details: { ...idle.details, request: "older" } }), false);
+  pi.emit("message_start", { message: idle }, ctx);
+  await schedule(h, { id: "check", prompt: "Check the result.", delayMs: 10, waitForResult: true });
+  const wait = streams.streamWaitInfo.get(manager);
+  assert.deepEqual(wait(), { kind: "scheduled", due: h.nowValue() + 10 });
+  assert.equal(h.before("Check booked."), undefined);
+  await h.settle();
+  assert.deepEqual(seen[1], [request, "scheduled check", 1]);
+  h.advance(10);
+  assert.equal(wait(), undefined, "a sent check is no longer an eligible future wake");
+  const check = { role: "custom", ...h.nativeMessages.get(h.injected[1]) };
+  assert.equal(valid(check), true);
+  pi.emit("message_start", { message: check }, ctx);
+  assert.equal(valid(check), true, "either message_start extension order");
+  assert.equal(h.before(DONE), undefined);
+  await h.settle();
+  assert.equal(valid(check), false);
+  assert.equal(seen.length, 3);
+  assert.deepEqual(seen[2], [request, undefined, 2]);
+});
+
+for (const kind of ["ready", "stale", "aborted", "user", "invalid", "failed", "pm"])
+  test(`PM questions: only a fresh, marker-free stream handback can close the exact request (${kind})`, async t => {
+    const h = streamHarness(t, kind === "pm"), { manager, ctx, messages, pi } = h;
+    if (kind === "pm") handshake(pi, { ctx });
+    else h.deliver(streams.DISPATCH, { session: ctx.sessionFile });
+    const { request } = h.request(), probes = [];
+    streams.streamHandbacks.set(manager, (id, commit) => { assert.equal(id, request); probes.push(commit); return true; });
+    const text = kind === "user" ? "USER_QUESTION: Approve this?" : kind === "invalid" ? "Help.\n\nSTATUS:BLOCKED user missing" : "Waiting for scope.";
+    messages.push({ ...assistant(text), stopReason: kind === "failed" ? "error" : "stop" });
+    const draft = handlerFor(pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+    if (kind === "stale") streams.streamHandbacks.delete(manager);
+    await h.settle({ aborted: kind === "aborted" });
+    if (kind === "ready") {
+      assert.equal(draft, undefined); assert.deepEqual(probes, [false, true]);
+      assert.equal(h.request().active, false); assert.equal(h.attempts(), 0);
+    } else {
+      assert.ok(!probes.includes(true), kind);
+      if (!["aborted", "failed"].includes(kind)) assert.equal(h.attempts(), 1, kind);
+    }
+  });
+
+for (const asking of [false, true])
+  test(`PM questions: pending child verification and a real child question take precedence (asking=${asking})`, async t => {
+    const events = makeBus(req => rpcTargetedStatus(req.params.runId, "running"));
+    const h = streamHarness(t, false, { events }), { ctx, manager, pi, messages } = h;
+    h.deliver(streams.DISPATCH, { session: ctx.sessionFile });
+    let probes = 0;
+    streams.streamHandbacks.set(manager, () => { probes++; return true; });
+    events.emit(mod.OBSERVED_RUN_START_TOPIC, { id: "oracle-1", agent: "oracle", sessionId: ctx.sessionFile });
+    if (asking) pi.emit("message_start", { message: blockingAsk("question") }, ctx);
+    messages.push({ ...assistant("Waiting for scope."), stopReason: "stop" });
+    const draft = handlerFor(pi, "agent_before_settle")(boundaryEvent(messages), ctx);
+    await h.settle();
+    assert.equal(probes, 0); assert.ok(h.request().active);
+    if (asking) { assert.equal(draft.entries.at(-1).details.ask.id, "question"); assert.equal(h.attempts(), 1); }
+    else { assert.equal(draft, undefined); assert.deepEqual(streams.streamWaitInfo.get(manager)(), { kind: "child" }); }
+  });
+
+test("stream: only a verified current child is a wait fact, not a pending check or a terminal run", async t => {
+  const events = makeBus(req => rpcTargetedStatus(req.params.runId, "running"));
+  const h = streamHarness(t, false, { events }), { ctx, manager } = h;
+  h.deliver(streams.DISPATCH, { session: ctx.sessionFile });
+  const wait = streams.streamWaitInfo.get(manager);
+  events.emit(mod.OBSERVED_RUN_START_TOPIC, { id: "oracle-1", agent: "oracle", sessionId: ctx.sessionFile });
+  h.before("Waiting for a child.");
+  assert.equal(wait(), undefined);
+  await h.settle();
+  assert.deepEqual(wait(), { kind: "child" });
+  events.emit(mod.OBSERVED_RUN_TERMINAL_TOPIC, { runId: "oracle-1", status: "stopped" });
+  assert.equal(wait(), undefined);
+});
+
+test("stream: a current child ask is recognized before either handler runs, and outranks a PM wait", async t => {
+  const h = streamHarness(t), { pi, ctx, manager } = h;
+  handshake(pi, { ctx });
+  streams.streamWaits.set(manager, () => true);
+  pi.events.emit(mod.OBSERVED_RUN_START_TOPIC, { id: "oracle-1", agent: "oracle", sessionId: ctx.sessionFile });
+  assert.equal(streams.streamCanAsk.get(manager)(), false, "a live child owns the wake");
+  const valid = streams.streamContinuations.get(manager), ask = blockingAsk("question");
+  assert.equal(valid(blockingAsk("other", { runId: "old" })), false);
+  assert.equal(valid(ask), true);
+  pi.emit("message_start", { message: ask }, ctx);
+  assert.equal(valid(ask), true);
+  assert.equal(h.before("One more result.").entries.at(-1).details.ask.id, "question");
+  await h.settle();
+  assert.equal(h.attempts(), 1);
+  pi.emit("message_start", { message: supervisorReply("question") }, ctx);
+  assert.equal(valid(ask), false);
+  const completion = { role: "custom", customType: "subagent-notify", details: { runs: [{ runId: "oracle-1" }] } };
+  assert.equal(valid(completion), true);
+  handshake(pi, { ctx, text: "different job" });
+  assert.equal(valid(completion), false);
+});
 
 test("FEATURE3: a one-shot task fires sendUserMessage once with the task id, then is removed from the store", async () => {
   const h = feature3Harness();
@@ -12729,6 +13418,29 @@ test("remote wake: an explicitly selected one-shot owns an unmarked settle until
   h.settle(PARENT_UUID);
   h.advance(60000);
   assert.equal(h.injected.length, 1, "the one-shot does not become a polling loop");
+});
+
+test("remote wake: intervalMs 1 on a selected check is a one-shot, never a millisecond poll", async t => {
+  const h = feature3Harness(); t.after(h.dispose); h.sessionStart(PARENT_UUID);
+  const job = { id: "build", prompt: "Inspect the original build.", delayMs: 74000, intervalMs: 1, waitForResult: true };
+  const { details } = await schedule(h, job);
+  assert.equal(details.status, "scheduled", details.message);
+  assert.match(details.message, /one-shot.*intervalMs/i);
+  assert.equal(details.task.intervalMs, undefined);
+  h.advance(1000);
+  assert.deepEqual((await schedule(h, job)).details.task, details.task);
+  assert.equal(persistedTasks(h)[0].intervalMs, undefined); assert.ok(persistedTasks(h)[0].wakeRequest);
+  h.advance(72_999); assert.equal(h.attempts(), 0);
+  h.advance(1); assert.equal(h.attempts(), 1);
+  h.settle(PARENT_UUID); h.advance(74_000);
+  assert.equal(h.attempts(), 1); assert.deepEqual(persistedTasks(h), []);
+  for (const patch of [{ intervalMs: 0 }, { waitForResult: "true" }, { intervalMs: 2 }]) {
+    const invalid = await schedule(h, { ...job, ...patch });
+    assert.equal(invalid.details.code, "invalid_arguments");
+    if (patch.intervalMs === 2) assert.match(invalid.details.message, /omit intervalMs/i);
+  }
+  assert.deepEqual(persistedTasks(h), []);
+  assert.equal((await schedule(h, { ...job, waitForResult: false })).details.task.intervalMs, 1);
 });
 
 test("remote wake: a check submitted by a timer or either hook owns the turn until delivery", async t => {
@@ -13361,17 +14073,6 @@ test("FEATURE3 A1: the firing envelope permits acting on the reminder within exi
   );
 });
 
-test("FEATURE3 A1 control: the legacy rendering still carries the old prohibition", () => {
-  // Positive control for A1's negative assertions: if the legacy renderer did NOT
-  // contain the prohibition, A1's absence checks would be vacuous.
-  const legacy = mod.legacyTaskFiringPrompt({ id: "m", prompt: "x", occurrenceId: `oc-${`a`.repeat(32)}` });
-  assert.ok(
-    legacy.includes("Do not call tools, execute commands, mutate files or other state"),
-    "the legacy rendering DID contain the prohibition A1 checks against",
-  );
-  assert.notEqual(legacy, mod.taskFiringPrompt({ id: "m", prompt: "x", occurrenceId: `oc-${`a`.repeat(32)}` }));
-});
-
 test("FEATURE3 A2: the stored prompt stays inside the single JSON payload line", () => {
   // Control characters, quotes, Unicode and embedded protocol-looking text in the
   // stored prompt must never become envelope syntax. The prompt is JSON-quoted on
@@ -13390,142 +14091,31 @@ test("FEATURE3 A2: the stored prompt stays inside the single JSON payload line",
   assert.ok(!text.includes("TASK: do something") || text.includes(JSON.stringify(nasty)), "embedded text is JSON-escaped, not raw");
 });
 
-test("FEATURE3 A3: an already-delivered OLD-envelope occurrence still reconciles", () => {
-  // Upgrade compatibility: the caller reconstructs the firing prompt and requires
-  // EXACT transcript confirmation. Without the legacy rendering, an occurrence
-  // delivered under the old wording could never match again and would stay
-  // `delivery_unconfirmed` forever.
-  const occurrenceId = `oc-${`c`.repeat(32)}`;
-  const task = { id: "m", prompt: "do the thing", occurrenceId };
-  const row = (t) =>
-    JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: t }] } });
-
-  const current = mod.taskFiringPrompt(task);
-  const legacy = mod.legacyTaskFiringPrompt(task);
-  const tail = row(legacy);
-
-  assert.equal(
-    mod.transcriptConfirmsDelivery(tail, legacy),
-    true,
-    "the complete legacy rendering confirms the old occurrence",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDelivery(tail, current),
-    false,
-    "the CURRENT rendering alone does NOT match an old-envelope row (the coupling this fixes)",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDeliveryEither(tail, current, legacy),
-    true,
-    "reconciling against either accepted rendering confirms it WITHOUT resending",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDeliveryEither(row(current), current, legacy),
-    true,
-    "a new-envelope row also confirms",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDeliveryEither(null, current, legacy),
-    false,
-    "missing evidence leaves the claim inert",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDeliveryEither(row(""), current, legacy),
-    false,
-    "an empty tail does not confirm",
-  );
-});
-
-test("one reconciliation settles current and legacy claims without clearing an assistant echo", async () => {
+test("only the complete firing prompt from the user role settles a claim", async () => {
   const h = feature3Harness();
   try {
     h.sessionStart(PARENT_UUID);
     delete h.pi.sendMessage; // Legacy hosts really sent these occurrences as user messages.
     h.pi.sendUserMessage = () => {}; // Decide independently which receipts reached the transcript.
-    for (const id of ["a", "b", "c"]) await schedule(h, { id, prompt: "same text", delayMs: 0 });
+    for (const id of ["a", "b", "c", "d", "e", "f"]) await schedule(h, { id, prompt: "same text", delayMs: 0 });
     h.advance(0);
-    const [a, b, c] = persistedTasks(h);
-    assert.ok([a, b, c].every((task) => task.occurrenceId));
+    const [a, b, c, d, e, f] = persistedTasks(h);
+    assert.ok([a, b, c, d, e, f].every((task) => task.occurrenceId));
     const rows = [
       transcriptRow("user", mod.taskFiringPrompt(a)),
-      transcriptRow("user", mod.legacyTaskFiringPrompt(b)),
+      transcriptRow("user", mod.taskOccurrenceEnvelope("b", b.occurrenceId)),
+      transcriptRow("user", `quoted: ${mod.taskFiringPrompt(d)}`),
+      transcriptRow("user", `${mod.taskFiringPrompt(e)}\ntrailing`),
+      transcriptRow("user", mod.taskFiringPrompt(f).slice(0, -1)),
       transcriptRow("assistant", mod.taskFiringPrompt(c)),
     ];
     writeFileSync(h.sessionFileFor(PARENT_UUID), rows.map((row) => JSON.stringify(row)).join("\n"));
     h.settle(PARENT_UUID);
-    assert.deepEqual(persistedTasks(h), [c]);
-    assert.equal(h.attempts(), 3, "reconciliation never resends an occurrence");
+    assert.deepEqual(persistedTasks(h), [b, c, d, e, f]);
+    assert.equal(h.attempts(), 6, "reconciliation never resends an occurrence");
   } finally {
     h.dispose();
   }
-});
-
-test("FEATURE3 A4: neither accepted rendering admits prefix, quoted, or appended rows", () => {
-  const occurrenceId = `oc-${`d`.repeat(32)}`;
-  const task = { id: "m", prompt: "do the thing", occurrenceId };
-  const row = (t) =>
-    JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: t }] } });
-  const current = mod.taskFiringPrompt(task);
-  const legacy = mod.legacyTaskFiringPrompt(task);
-  const firstLine = mod.taskOccurrenceEnvelope("m", occurrenceId);
-
-  for (const [name, t] of [
-    ["current", current],
-    ["legacy", legacy],
-  ]) {
-    assert.equal(mod.transcriptConfirmsDeliveryEither(row(firstLine), current, legacy), false, `${name}: envelope-only must not confirm`);
-    assert.equal(mod.transcriptConfirmsDeliveryEither(row(`quoted: ${t}`), current, legacy), false, `${name}: quoted row must not confirm`);
-    assert.equal(mod.transcriptConfirmsDeliveryEither(row(`${t}\ntrailing`), current, legacy), false, `${name}: appended text must not confirm`);
-    assert.equal(mod.transcriptConfirmsDeliveryEither(row(t.slice(0, -1)), current, legacy), false, `${name}: truncated row must not confirm`);
-    assert.equal(mod.transcriptConfirmsDeliveryEither(row(t), current, legacy), true, `${name}: exact row confirms`);
-  }
-
-  // An assistant row is never delivery evidence, for either rendering.
-  const assistantRow = JSON.stringify({
-    type: "message",
-    message: { role: "assistant", content: [{ type: "text", text: current }] },
-  });
-  assert.equal(mod.transcriptConfirmsDeliveryEither(assistantRow, current, legacy), false, "an assistant echo is not delivery evidence");
-});
-
-test("FEATURE3 R3b: only the complete firing prompt is delivery evidence", () => {
-  // Review finding: the confirmation check used `text.includes(envelope)`, so a row
-  // echoing ONLY the envelope (the first line of the real firing prompt) settled a
-  // claim. That could advance an interval or delete a one-shot without proof the
-  // full reminder ever reached the model.
-  const occurrenceId = `oc-${"1".repeat(32)}`;
-  const envelope = mod.taskOccurrenceEnvelope("a", occurrenceId);
-  const row = (text) =>
-    JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
-
-  const full = mod.taskFiringPrompt({ id: "a", prompt: "do the thing", occurrenceId });
-
-  assert.equal(
-    mod.transcriptConfirmsDelivery(row(envelope), full),
-    false,
-    "an envelope-only row is NOT complete delivery evidence",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDelivery(row(`padding ${envelope} padding`), full),
-    false,
-    "an envelope embedded mid-text is not the generated firing prompt",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDelivery(row(`quoted: ${full}`), full),
-    false,
-    "a row that merely QUOTES the full prompt is not an exact delivery row",
-  );
-  assert.equal(
-    mod.transcriptConfirmsDelivery(row(`${full}\ntrailing note`), full),
-    false,
-    "a row with extra appended text is not the generated firing prompt",
-  );
-  // The COMPLETE firing prompt, byte-exact, still confirms.
-  assert.equal(
-    mod.transcriptConfirmsDelivery(row(full), full),
-    true,
-    "the complete generated firing prompt confirms delivery",
-  );
 });
 
 test("FEATURE3 R3c: an unexpected valid-byte change is never adopted", async () => {

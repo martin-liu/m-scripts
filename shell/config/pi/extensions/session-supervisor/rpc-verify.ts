@@ -26,7 +26,7 @@ export function sessionIdentity(ctx: SupervisorContext | undefined): string {
 }
 
 /** A transcript read needs a file path: a bare session id is not a fallback. */
-export function sessionTranscriptPath(ctx: SupervisorContext | undefined): string {
+export function sessionTranscriptPath(ctx: { sessionManager?: { getSessionFile?: () => string | undefined }; sessionFile?: string } | undefined): string {
   try {
     const fromManager = ctx?.sessionManager?.getSessionFile?.();
     if (typeof fromManager === "string" && fromManager.length > 0) return fromManager;

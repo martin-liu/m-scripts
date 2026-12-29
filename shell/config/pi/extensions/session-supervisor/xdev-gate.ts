@@ -41,7 +41,7 @@ const same = (a: unknown,b: unknown) => canonical(a) === canonical(b);
 const within = (dir: string, path: string) => { const rel = relative(dir, path); return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel); };
 const controlRoot = () => join(homedir(), ".pi", "xdev");
 const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const sourcePaths = ["session-supervisor.ts", "worker-launch.ts", ...["xdev-gate", "xdev-intake", "xdev-snapshot", "provenance", "transcript", "protocol", "ids", "marker", "markdown", "tasks", "wake", "rpc-verify"].map(n => `session-supervisor/${n}.ts`), ...["oracle-delivery", "worker", "oracle", "planner"].map(n => `../agents/${n}.md`)];
+const sourcePaths = ["session-supervisor.ts", "worker-launch.ts", "streams.ts", ...["role.ts", "contract.ts", "store.ts", "ui.ts"].map(n => `streams/${n}`), ...["xdev-gate", "xdev-intake", "xdev-snapshot", "provenance", "transcript", "protocol", "ids", "marker", "markdown", "tasks", "wake", "rpc-verify"].map(n => `session-supervisor/${n}.ts`), ...["oracle-delivery", "worker", "oracle", "planner"].map(n => `../agents/${n}.md`)];
 const policyFiles = sourcePaths.map(n => resolve(extensionDir, n));
 function policyHash() {
   const managed = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");

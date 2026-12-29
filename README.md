@@ -57,9 +57,43 @@ Pi packages are declared in `settings.json` and reconciled by Pi:
 * `@ff-labs/pi-fff` — replaces the built-in `find` and `grep` with the indexed,
   frecency-ranked FFF search tools (`pi-fff.json` selects `override` mode).
 
-On a Mac with Pi installed, run `node tests/installed-pi-boundary.mjs` to check the effective
-child prompts and role catalog offline. Add `--strict-retirement` to check that the old role
-is no longer discoverable, not just hidden from the catalog.
+On macOS with Pi 1.10.0 or 1.11.0 and pi-subagents 0.91.0, run `node tests/installed-pi-boundary.mjs`
+to check child prompts and launch restrictions offline. Add `--strict-retirement` to require
+that the old role is no longer discoverable, not just blocked at launch.
+
+To run several pieces of work at once, open one Pi in Pi Web or Zellij and use `/streams` →
+**Make this session PM**. Then talk only to the PM, in plain language. When your message starts new
+work, the PM asks to open a stream (`W1`, `W2`, … or a name you choose); after a minute without an
+answer it opens anyway. Each stream has its own Pi session, which opens, closes 10 minutes after its work is
+accepted, and reopens by itself; ask the PM to close finished sessions sooner.
+Up to 10 run at once. You can open any of them to watch or talk to it directly;
+in Zellij they share a background tab named `streams`. A pending scheduled task keeps a session open.
+
+Each stream keeps its conclusion, evidence and next step in `.tmp/streams/`; `index.md` lists them all.
+Git usually ignores `.tmp/`, so ask the PM to copy results you want to keep. Streams work in the
+PM's folder unless one needs its own worktree or another repository.
+
+Questions, suggestions and new requirements join the open project; they never replace it. Esc or Stop
+pauses the project, and so does closing Pi or restarting Pi Web. Your next message resumes it, and
+interrupted work is checked before anything runs again. To end a project early, use
+`/streams` → **Close project**.
+
+The PM wakes for results, blockers and decisions, not routine progress. If an unfinished project goes
+quiet, it rechecks after 5, 10, 20, 30 and 60 minutes, then every 2 hours. If the model provider
+is down longer than Pi retries, the PM and running streams try again on the same schedule.
+
+Pi defaults to proceeding with non-destructive work in scope, including development clusters
+and GPU training. A pilot size is not a cap. Explicit limits, access rules and production
+protections still apply.
+
+`/streams` and `node bin/pi-stream-status.mjs --json` show status and idle times without model tokens.
+In another terminal, join by hand with `/streams join W3`. After an upgrade, `/reload` every Pi
+session or restart Pi Web. Old tracks are not migrated.
+
+Claude Code can be the PM instead (experimental, Node 26). Run
+`claude --plugin-dir shell/config/claude-plugins/stream-pm` in your project (use the full path),
+start with `/stream-pm:start <goal>`, then join sessions from Pi with `/streams join api`; they do not
+open by themselves. Esc stops automatic wakes until `/stream-pm:resume`; `/stream-pm:stop` pauses.
 
 Type `/xdev <request>` in an idle Pi TUI to start or resume an objective. Pi keeps its contract
 and tracker under `.tmp/xdev/` at the Git worktree root, or in the current directory outside Git.
@@ -71,9 +105,10 @@ wait is not proof that the child stopped. Automatic continuation has no turn-cou
 cap by default; `PI_MAX_CONTINUATIONS=0` disables it. Neither a wake nor a status
 grants authorization.
 
-The default Worker deadline is 30 minutes for the whole run, not an inactivity timeout.
+By default, a background Worker in the TUI gets a check-in every 30 minutes, not a deadline.
+Foreground and headless Workers default to a 30-minute run deadline.
 The deadline and checkpoint timers pause while the child is blocked on a supervisor reply.
-For a known long check, the parent can set `options.timeoutMs` and request a handoff before
+For a known long check, the parent can set top-level `timeoutMs` and request a handoff before
 expiry with `options.checkpointBeforeDeadlineMs`. In `pi -p`, the host's separate wait for
 background work also defaults to 30 minutes. A longer child deadline does not extend that
 wait; the plugin's global `timeoutMs` in `~/.pi/agent/extensions/subagent/config.json` does.

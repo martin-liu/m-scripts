@@ -5,36 +5,35 @@
 // User contact requires a matching current-request Oracle assessment and
 // question; other blockers report non-delivery, not a request for input.
 
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { enrollGate, openGate, setActiveGate, GATE_ENTRY, type GatePin } from "./session-supervisor/xdev-gate.ts";
 
 import { INTAKE_ENTRY, createWorkspace, finishView, intakeDecision, intakePrompt, intakeReads, isIntake, prepareSchema, projectRoot, tracker, verifyWorkspace, workspaceVacant, type Intake } from "./session-supervisor/xdev-intake.ts";
 
+import { ANSWER, CHAT, DISPATCH, QUESTION, streamAnswers, streamCanAsk, streamStarts, streamContinuations, streamControls, streamHolds, streamOutages, streamOracle, streamParks, streamRechecks, streamRequests, streamRoles, streamHandbacks, streamSettles, streamStops, streamTimers, streamTransient, streamWaitInfo, streamWaits, slashCommand, UPDATES } from "./streams/role.ts";
 export { GATE_ENTRY };
 const GATE_TRANSPORT = "pi:xdev:transport:v1";
 const GATE_SUFFIX = "pi:xdev:contract:v1";
-import { asRecord, AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, LONE_STATUS_WORD, MAX_RESULT_ARTIFACT_BYTES, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PAYLOAD_FREE_STATUSES, PAYLOAD_REQUIRED_STATUSES, PROSE_JOINER, PROTOCOL_LINE, PROVENANCE_CUSTOM_TYPE, QUOTED_STATUS_MENTION_FOR, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, START_FORM_EVENTS, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations } from "./session-supervisor/protocol.ts";
+import { asRecord, AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PROVENANCE_CUSTOM_TYPE, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations } from "./session-supervisor/protocol.ts";
 import type { ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorHandlerResult, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
 
-export { AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, DEFAULT_MAX_CONTINUATIONS, HARD_MAX_CONTINUATIONS, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PROVENANCE_CUSTOM_TYPE, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, SUBAGENT_RPC_READY_TOPIC, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations, sanitizeOscField } from "./session-supervisor/protocol.ts";
+export { AFPLAY_PATH, BRIDGE_CUSTOM_TYPE, BRIDGE_HEADER, DEFAULT_MAX_CONTINUATIONS, HARD_MAX_CONTINUATIONS, NOTIFICATION_SOUND, OSC_NOTIFY, OSC_NOTIFY_UNVERIFIED_ESCALATION, OSC_NOTIFY_UNVERIFIED_WAIT, PROVENANCE_CUSTOM_TYPE, REPAIR_CUSTOM_TYPE, REPAIR_HEADER, REQUEST_GENERATION_CUSTOM_TYPE, SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST_TOPIC, SUBAGENT_RPC_VERSION, WAIT_BRIDGE_NOT_READY_RETRIES, WAIT_BRIDGE_NOT_READY_RETRY_MS, WAIT_RECHECK_MS, WAIT_VERIFICATION_MS, resolveMaxContinuations } from "./session-supervisor/protocol.ts";
 export type { DeclaredStatus, ReadonlySessionView, SupervisorApi, SupervisorContext, SupervisorEventBus, SupervisorHandlerResult, ToolRegistrationApi } from "./session-supervisor/protocol.ts";
 import { markerProblemFor, readDeclaredMarker, messageText, isAssistantMessage, isGenuineQueuedWork, MARKER_PROBLEM_NOTICE } from "./session-supervisor/marker.ts";
 import type { DeclaredMarker } from "./session-supervisor/marker.ts";
 import { mintLineageToken, sessionUuid, taskOccurrenceEnvelope } from "./session-supervisor/ids.ts";
-import { currentRuntimeInstanceId, defaultReadFile, deliveredUserText, transcriptRows, isAbsolutePath, readJsonArtifact, readTranscriptTail, worstCaseTaskRowBytes } from "./session-supervisor/transcript.ts";
+import { currentRuntimeInstanceId, defaultReadFile, deliveredUserText, transcriptRows, isAbsolutePath, readJsonArtifact, readTranscriptTail } from "./session-supervisor/transcript.ts";
 import type { ObservedRun, ProvenanceRecord, ReadFile } from "./session-supervisor/transcript.ts";
 export { sessionUuid, taskOccurrenceEnvelope };
 
 // Re-exported so existing consumers (and the test suite) keep importing these off the
 // extension entry point after they moved into `session-supervisor/transcript.ts`.
-export { currentRuntimeInstanceId, defaultReadFile, isAbsolutePath, readJsonArtifact, readTranscriptTail, setRuntimeInstanceIdForTests, transcriptConfirmsDelivery, transcriptConfirmsDeliveryEither, worstCaseTaskRowBytes, TRANSCRIPT_ROW_WORST_CASE_BYTES_PER_CODE_UNIT, TRANSCRIPT_TAIL_BYTES } from "./session-supervisor/transcript.ts";
+export { currentRuntimeInstanceId, defaultReadFile, isAbsolutePath, readJsonArtifact, readTranscriptTail, setRuntimeInstanceIdForTests, TRANSCRIPT_TAIL_BYTES } from "./session-supervisor/transcript.ts";
 export type { ObservedRun, ProvenanceRecord, ReadFile } from "./session-supervisor/transcript.ts";
 export { markerProblemFor, readDeclaredMarker, isToolCallPart, messageText, finalNonBlankLine, isAssistantMessage, isFenceDecorated, isIndentedCodeLine, protocolLine, declaredStatusOf, countProtocolLines, mentionsQuotedStatus, lineDeclares, isDocumentationLine, isProseMenu, splitAroundSeparators, MENU_BOUNDARY, isGenuineQueuedWork, MARKER_PROBLEM_NOTICE } from "./session-supervisor/marker.ts";
 export type { DeclaredMarker } from "./session-supervisor/marker.ts";
-import { lineStructure } from "./session-supervisor/markdown.ts";
 export { lineStructure } from "./session-supervisor/markdown.ts";
 export type { LineStructure, BlockNode, BlockType } from "./session-supervisor/markdown.ts";
 
@@ -58,7 +57,6 @@ import {
   parseTaskToolParams,
   serializeTaskSnapshot,
   taskFiringPrompt,
-  legacyTaskFiringPrompt,
   taskSnapshotKey,
   taskStatus,
   defaultTasksDir,
@@ -94,7 +92,6 @@ export {
   taskFiringPrompt,
   CONTINUATION_INSTRUCTION,
   MARKER_INSTRUCTION,
-  legacyTaskFiringPrompt,
   mintOccurrenceId,
   SCHEDULE_TASK_SCHEMA,
   CANCEL_TASK_SCHEMA,
@@ -161,13 +158,17 @@ export const IDLE_NUDGE_COOLDOWN_MS = 60_000;
 export const IDLE_NUDGE_CUSTOM_TYPE = "session-supervisor:idle-nudge:v1";
 
 /** Both continuation paths reconcile existing work. Neither authorizes a retry or a new effect. */
-const CONTINUATION_GUIDANCE = [
+const continuationGuidance = (project: boolean) => [
   "Continue if not finished. This is the existing request, not a new task. Take the next authorized action now.",
-  "Reconcile outstanding runs and partial work first. An uncertain receipt or lost wake is not proof a writer stopped. Inspect before repeating any non-idempotent action.",
+  (project
+    ? "Advance independent ready work or verify and deliver the integrated result. For a missing prerequisite, take the shortest authorized step to obtain it now. Reconcile ownership, original receipts and partial work for the affected runs before acting on them. After failure try a materially different authorized approach, not a recap. Silence never proves a writer stopped. Never poll, replay operations or replace uncertain writers."
+    : "Reconcile outstanding runs and partial work first.") +
+    " An uncertain receipt or lost wake is not proof a writer stopped. Inspect before repeating any non-idempotent action.",
   "If the objective was delivered, do not repeat work: report STATUS:DONE. If no authorized progress remains, report the evidenced STATUS:BLOCKED under the contact and settlement rules. Only a verified user dependency calls for a question.",
   "Respect user abort and steering, scope, permissions, and approvals. This message grants NO new authorization.",
 ].join("\n");
-export const IDLE_CONTINUE_PROMPT = `[session-supervisor:idle-continue]\n\n${CONTINUATION_GUIDANCE}`;
+const idlePrompt = (project: boolean) => `[session-supervisor:idle-continue]\n\n${continuationGuidance(project)}`;
+export const IDLE_CONTINUE_PROMPT = idlePrompt(false);
 
 /** A tool result can be terminal at settlement or still in progress on reload. Only an assistant records a provider failure. */
 function modelTurnState(messages: unknown[]): "completed" | "failed" | "incomplete" {
@@ -231,13 +232,9 @@ export {
 
 import {
   readObservedRunEvidence,
-  parseProvenanceRecord,
   restoreProvenance,
   currentLineageGeneration,
-  latestPersistedGeneration,
   provenanceBelongsToCurrentGeneration,
-  waitEventIsTerminal,
-  waitEventIsStartForm,
   LEGACY_NO_LINEAGE_SENTINEL,
 } from "./session-supervisor/provenance.ts";
 import type { ProvenanceIndex } from "./session-supervisor/provenance.ts";
@@ -249,8 +246,6 @@ export {
   currentLineageGeneration,
   latestPersistedGeneration,
   provenanceBelongsToCurrentGeneration,
-  waitEventIsTerminal,
-  waitEventIsStartForm,
   LEGACY_NO_LINEAGE_SENTINEL,
 } from "./session-supervisor/provenance.ts";
 
@@ -264,25 +259,8 @@ import {
 } from "./session-supervisor/rpc-verify.ts";
 export { rpcReplyProvesCurrentOwner, rpcReplyIsBridgeNotReady } from "./session-supervisor/rpc-verify.ts";
 
-/**
- * Extract the run id an observed-run ledger row is keyed by, for exact matching.
- *
- * `observedRuns` is keyed by the exact run id, so a WAIT whose id is only a
- * PREFIX must never match a longer observed run: the map lookup is exact by
- * construction, and this helper documents that invariant at the call site.
- */
-function observedRunExists(observedRuns: Map<string, ObservedRun>, runId: string): boolean {
-  return runId.length > 0 && observedRuns.has(runId);
-}
-
-/** Notification event shape this extension reads. */
-interface SettleEventLike {
-  type?: unknown;
-  paneId?: unknown;
-}
-
 /** Runnable context for the same objective; only a valid legacy step may be quoted. */
-export function buildBridgeEntry(marker: DeclaredMarker | null): {
+export function buildBridgeEntry(marker: DeclaredMarker | null, project = false): {
   type: "custom_message";
   customType: string;
   content: string;
@@ -291,7 +269,7 @@ export function buildBridgeEntry(marker: DeclaredMarker | null): {
   // Do not turn prose, examples or rejected marker payloads into instructions.
   const content = [BRIDGE_HEADER,
     ...(marker?.status === "continue" ? [`You declared: STATUS:CONTINUE ${marker.payload}`] : []),
-    CONTINUATION_GUIDANCE,
+    continuationGuidance(project),
   ].join("\n");
   return {
     type: "custom_message",
@@ -407,14 +385,21 @@ export function registerSessionSupervisor(
   // Pi carries the input hook's images array unchanged to a starting prompt, even
   // across text transformations and template expansion. Object identity is local:
   // consumed input leaves no text reservation that a later request can inherit.
-  type InputSource = "human" | "extension";
+  type InputSource = "interactive" | "rpc" | "extension";
   let inputSources = new WeakMap<object, InputSource>();
   let startingInput: InputSource | undefined;
+  type Controls = NonNullable<ReturnType<typeof streamControls.get>>;
+  type ResumeInput = { text: string; images: unknown[]; session: string; manager: ReadonlySessionView; controls: Controls;
+    previous: string; generation: string };
+  let resumeInput: ResumeInput | undefined, startingResume: ResumeInput | undefined;
+  let startingHuman: { controls?: Controls; prompt: string; images: boolean } | undefined;
   const forgetInputs = () => {
     inputSources = new WeakMap();
     startingInput = undefined;
     startingArm = enrollment = undefined;
     startingSlash = submitted = undefined;
+    startingResume = resumeInput = undefined;
+    startingHuman = undefined;
     declarePrepare(objective?.route === "intake" && !pin);
     declareCheck(!!pin); // An interrupted prepare must not leave a staged declaration behind.
   };
@@ -551,6 +536,40 @@ export function registerSessionSupervisor(
     try { api.appendEntry?.(WAKE_SELECTION, { session: currentSessionId, request: taskWakeBinding() }); } catch { /* no local selection */ }
   };
   const CLOSED_REQUEST = "session-supervisor:closed-request:v1";
+  const STREAM_FAILURE = "streams:failed-request";
+  const STREAM_OUTAGE = "streams:outage";
+  const STREAM_RECHECK = "streams:recheck";
+  const STREAM_QUIET = "streams:quiet";
+  const recheckMinutes = [5, 10, 20, 30, 60, 120];
+  // A reservation fences an ambiguous send. Only a live receipt advances the quiet window.
+  type Quiet = { session: string; request: string; key: string; level: number; at: number; ticket?: string };
+  // A provider outage proves nothing about the project. Keep the request and retry on the same schedule.
+  let outage: { session: string; request: string; level: number; at: number } | undefined;
+  const noteOutage = (level?: number) => {
+    outage = level === undefined ? undefined : { session: currentSessionId, request: wakeRequest(), level, at: now() };
+    api.appendEntry?.(STREAM_OUTAGE, outage ?? { session: currentSessionId, request: wakeRequest() });
+  };
+  let quiet: Quiet | undefined, deliveredTicket: string | undefined, startingTicket: unknown;
+  const sameFacts = (key: string) => quiet?.session === currentSessionId && quiet.request === wakeRequest() && quiet.key === key ? quiet : undefined;
+  const noteQuiet = (key: string, level = sameFacts(key)?.level ?? 0, ticket?: string) => {
+    quiet = { session: currentSessionId, request: wakeRequest(), key, level, at: now(), ticket };
+    api.appendEntry?.(ticket ? STREAM_RECHECK : STREAM_QUIET, quiet);
+  };
+  // A verified event outside the stream ledger also breaks a no-progress streak.
+  const newProjectFact = () => {
+    if (quiet?.key && sameFacts(quiet.key) && streamActive()) noteQuiet("", 0);
+  };
+  // Startup and tree navigation also mint a generation, but neither delivers work.
+  let streamRequestOpen = false;
+  // The bus persists revocation against the *old* request, before the supervisor
+  // clears it. A storage error must not let that request remain active locally.
+  const retireStream = (reason: string) => {
+    if (!streamRequestOpen) return;
+    const manager = taskContext?.sessionManager;
+    try { if (manager) streamControls.get(manager)?.retire(reason); }
+    catch (error) { taskContext?.ui?.notify(`Stream project retirement failed: ${String(error)}`, "error"); }
+    streamRequestOpen = false;
+  };
   let closedWakeRequest: string | undefined;
   const wakeRequestClosed = () => closedWakeRequest === wakeRequest();
   let taskContext: SupervisorContext | undefined;
@@ -558,21 +577,32 @@ export function registerSessionSupervisor(
   // A queue is not retractable. Put the instructions in native details, not
   // content: only the pre-model context hook may resolve a current ticket.
   // The ticket carries its own immutable payload across rebooking and reload.
-  const boundWake = (kind: "task" | "child" | "idle", ticket: string, prompt: string | ChildAsk) => ({
+  const boundWake = (kind: "task" | "child" | "idle", ticket: string, prompt: string | ChildAsk, project?: string) => ({
     customType: BOUND_WAKE_TYPE, display: false as const, content: ticket,
-    details: { kind, session: currentSessionId, request: kind === "task" ? taskWakeBinding() : wakeRequest(),
+    details: { kind, session: currentSessionId, request: kind === "task" ? taskWakeBinding() : wakeRequest(), ...(project ? { project } : {}),
       ...(typeof prompt === "string" ? { prompt } : { ask: prompt, prompt: childRequestPrompt(prompt) }) },
   });
   const sendBoundWake = (...args: Parameters<typeof boundWake>) => {
     if (!api.sendMessage) throw new Error("request-bound message delivery unavailable");
     api.sendMessage(boundWake(...args), { triggerTurn: true, deliverAs: "followUp" });
   };
-  const currentBoundWake = (raw: unknown) => {
+  const currentBoundWake = (raw: unknown, receiving = false) => {
     const msg = asRecord(raw), data = asRecord(msg?.details);
     if (msg?.role !== "custom" || msg.customType !== BOUND_WAKE_TYPE || typeof msg.content !== "string" ||
         !data || (data.kind !== "task" && data.kind !== "child" && data.kind !== "idle") || typeof data.prompt !== "string" ||
         data.session !== currentSessionId || data.request !== (data.kind === "task" ? taskWakeBinding() : wakeRequest()) ||
         userStopLatched || wakeRequestClosed()) return;
+    if (data.project !== undefined) {
+      if (data.kind !== "idle" || typeof data.project !== "string" || !taskContext || !streamActive()) return;
+      // Verify once at live delivery. Work done by this turn can change the fingerprint.
+      if (receiving) {
+        if (compacting || pendingRecovery?.ticket !== msg.content || sameFacts(data.project)?.ticket !== msg.content) return;
+        try {
+          requireStreamGeneration(taskContext);
+          if (pmControls(taskContext)?.progress?.(wakeRequest(), true) !== data.project) return;
+        } catch { return; }
+      } else if (deliveredTicket !== msg.content) return;
+    }
     if (data.ask !== undefined) {
       const ask = asRecord(data.ask);
       if (!ask || typeof ask.runId !== "string" || typeof ask.id !== "string" || typeof ask.check !== "boolean" ||
@@ -611,6 +641,11 @@ export function registerSessionSupervisor(
     if (!Array.isArray(messages) || !messages.some(m => m?.role === "custom" && scopedDeliveryType(m.customType))) return;
     // A foreground ask can precede its launch result; a notice appended during compaction can lack message_start.
     for (const msg of messages) observeChildDelivery(msg);
+    // Before-settle drafts can be discarded by a later handler. Debit only a
+    // committed bridge/repair actually projected for the next model call.
+    const last = messages.at(-1);
+    if (last?.role === "custom" && (last.customType === BRIDGE_CUSTOM_TYPE || last.customType === REPAIR_CUSTOM_TYPE) &&
+        typeof last.details?.project === "string" && projectDelivery(last) && !sameFacts(last.details.project)) noteQuiet(last.details.project);
     const filtered = messages.flatMap(msg => {
       if (msg?.role !== "custom") return [msg];
       const visible = projectDelivery(msg);
@@ -641,6 +676,7 @@ export function registerSessionSupervisor(
     } else {
       if (message.customType !== BOUND_WAKE_TYPE || asRecord(message.details)?.kind !== "task") return false;
       if (!currentBoundWake(raw)) return true; // A late message does not touch the replacement's wake.
+      if (typeof message.content === "string" && selectedSendsThisTurn.has(message.content)) newProjectFact();
     }
     resetReminderTurn();
     cancelWaitVerification();
@@ -878,8 +914,9 @@ export function registerSessionSupervisor(
   };
 
   /** End only this request's automatic checks, never the session's independent reminders. */
-  const retireScheduledWakes = (ctx?: SupervisorContext, closeRequest = false) => {
+  const retireScheduledWakes = (ctx?: SupervisorContext, closeRequest = false, reason = "closed") => {
     if (ctx !== undefined && sessionIdentity(ctx) !== currentSessionId) return;
+    if (closeRequest) retireStream(reason);
     resetReminderTurn();
     // The host cannot retract submitted tickets. Reject them even if a fresh
     // registration later adopts this generation and compaction hid its stop.
@@ -951,7 +988,7 @@ export function registerSessionSupervisor(
 
   /** Restore only positively bound checks. A claimed record can regain a
    * receipt observer, never permission for another send. */
-  const restoreScheduledChecks = (ctx: SupervisorContext, turn: ReturnType<typeof modelTurnState>) => {
+  const restoreScheduledChecks = (ctx: SupervisorContext, failed: boolean) => {
     if (!wakeEnabled() || sessionIdentity(ctx) !== currentSessionId) return;
     for (const raw of readSessionEntries(ctx.sessionManager)) {
       const entry = asRecord(raw), data = asRecord(entry?.data);
@@ -964,11 +1001,11 @@ export function registerSessionSupervisor(
     for (const task of tasks.values()) {
       if (task.wakeRequest !== taskWakeBinding()) continue;
       activeWakeTasks.add(task);
-      if (turn === "failed") continue;
+      if (failed) continue;
       if (task.occurrenceId) watchTaskReceipt(task);
       else armTask(task);
     }
-    if (turn === "failed") retireScheduledWakes(ctx); // Keep this veto even if compaction hides the failure.
+    if (failed) retireScheduledWakes(ctx); // Keep this veto even if compaction hides the failure.
   };
 
   /**
@@ -1078,7 +1115,6 @@ export function registerSessionSupervisor(
     const expected = new Map<string, ScheduledTask>();
     for (const task of tasks.values()) if (task.occurrenceId) {
       expected.set(taskFiringPrompt(task), task);
-      expected.set(legacyTaskFiringPrompt(task), task);
     }
     const inspect = (raw: unknown) => {
       const row = asRecord(raw);
@@ -1215,7 +1251,8 @@ export function registerSessionSupervisor(
       catch { /* A booked timer still fires without a restored selection. */ }
     }
     armTask(task);
-    return taskToolResult({ status: "scheduled", task: taskView(task) });
+    const message = parsed.waitForResult && asRecord(args)?.intervalMs === 1 ? "One-shot selected; ignored intervalMs=1. Omit intervalMs next time." : undefined;
+    return taskToolResult({ status: "scheduled", task: taskView(task), ...(message && { message }) });
   };
 
   /** The `cancel_task` tool. */
@@ -1363,7 +1400,6 @@ export function registerSessionSupervisor(
     for (const task of loaded.tasks) tasks.set(task.id, task);
     armCurrentSessionTasks(false); // Bound checks need their restored request and interruption state first.
   };
-
 
   /**
    * Persist one provenance record, best-effort.
@@ -1588,11 +1624,13 @@ export function registerSessionSupervisor(
         !api.appendEntry || !api.setActiveTools || !api.getActiveTools || !api.registerTool || !ctx.sessionManager?.getBranch ||
         (!fresh && !statSync(sessionTranscriptPath(ctx), { throwIfNoEntry: false })?.isFile())) throw Error("xdev requires an idle, saved root TUI session.");
   };
-  const previousWritersClosed = (ctx: SupervisorContext) => {
+  const previousWritersClosed = (ctx: SupervisorContext, recovering?: string) => {
     for (const r of restoreProvenance(ctx.sessionManager!.getBranch!()).values()) {
-      if (r.sessionUuid !== sessionUuid(sessionTranscriptPath(ctx)) || readOnlyRole(r.agent)) continue;
+      if (r.sessionUuid !== sessionUuid(sessionTranscriptPath(ctx))) continue;
+      // Even read-only children cannot carry a pending decision across processes.
+      if (readOnlyRole(r.agent) && (r.terminal || recovering !== `${r.lineage}:${r.requestEpoch}`)) continue;
       const proof = r.asyncDir && readJsonArtifact(join(r.asyncDir, "process-terminal.json"), readFile);
-      if (!proof || proof.runId !== r.runId || proof.state !== "observed") throw Error("A previous writer has no native process-terminal proof. Enroll only after it is reconciled.");
+      if (!proof || proof.runId !== r.runId || proof.state !== "observed") throw Error("A previous writer or child has no native process-terminal proof. Enroll only after it is reconciled.");
     }
   };
   const resumeObjective = (ctx: SupervisorContext) => {
@@ -1620,7 +1658,8 @@ export function registerSessionSupervisor(
   } });
 
   /** Wipe the observed-run ledger and open a new request epoch. */
-  const clearObservedRuns = () => {
+  const clearObservedRuns = (delivered = false) => {
+    streamRequestOpen = delivered;
     objective = undefined;
     declarePrepare(false);
     if (pin) mountPin();
@@ -2023,6 +2062,7 @@ export function registerSessionSupervisor(
   const latchUserStop = () => {
     forgetInputs(); // A second abort also supersedes inputs submitted before it.
     if (userStopLatched) return;
+    retireStream("stopped");
     userStopLatched = true;
     persistInterruption();
     cancelWaitVerification();
@@ -2059,8 +2099,8 @@ export function registerSessionSupervisor(
 
   type ChildAsk = { runId: string; id: string; check: boolean };
   const childRequestPrompt = ({ id, check }: ChildAsk) => check
-    ? `The reply to child request ${JSON.stringify(id)} failed. Check subagent_supervisor({ action: "pending" }); reply only to a still-pending request for this objective. Do not relaunch or infer permission.`
-    : `A child has an unanswered blocking supervisor request. Reply with subagent_supervisor({ action: "reply", replyTo: ${JSON.stringify(id)}, message }). Give only permitted facts or an in-scope decision; otherwise ask the same child to return partial work and name its blocker. Do not wait, relaunch, or infer permission.`;
+    ? `The reply to child request ${JSON.stringify(id)} failed. Check subagent_status({}) once; use subagent_reply only for a still-pending request for this objective. Do not relaunch or infer permission.`
+    : `A child has an unanswered blocking supervisor request. Reply with subagent_reply({ replyTo: ${JSON.stringify(id)}, message }). Give only permitted facts or an in-scope decision; otherwise ask the same child to return partial work and name its blocker. Do not wait, relaunch, or infer permission.`;
 
   /** Bind a native foreground launch or exact reply attempt to the request that issued it. */
   const observeChildCall = (raw: unknown) => {
@@ -2070,12 +2110,13 @@ export function registerSessionSupervisor(
       saveTransport({ call: call.toolCallId, role: typeof args.agent === "string" ? args.agent : "unknown", runId: null, admitted: true });
     }
     if (call.toolName === "subagent" && args.action === undefined) foregroundLaunchCalls.add(call.toolCallId);
-    if (call.toolName === "subagent_supervisor" && args.action === "reply" && typeof args.replyTo === "string") replyCalls.set(call.toolCallId, args.replyTo);
+    if ((call.toolName === "subagent_reply" || (call.toolName === "subagent_supervisor" && args.action === "reply")) &&
+        typeof args.replyTo === "string") replyCalls.set(call.toolCallId, args.replyTo);
   };
 
   /** The marker precedes work in this generation. Duplicate markers written on START do not reset it. */
-  const restoreChildDeliveries = (entries: unknown[]) => {
-    let current = false;
+  const restoreRequestDeliveries = (entries: unknown[]) => {
+    let current = false, delivered = false;
     const messages: unknown[] = [];
     for (const raw of entries) {
       const entry = asRecord(raw);
@@ -2090,12 +2131,16 @@ export function registerSessionSupervisor(
           if (call?.type === "toolCall") observeChildCall({ toolName: call.name, toolCallId: call.id, args: call.arguments });
         }
       }
-      if (current) messages.push(raw);
+      if (!current) continue;
+      if ((entry?.type === "message" && msg?.role === "user") || (entry?.type === "custom_message" &&
+        entry.customType === DISPATCH && asRecord(entry.details)?.session === currentSessionFile)) delivered = true;
+      messages.push(raw);
     }
     // A foreground ask may precede its launch tool result. Bind the results first,
     // then replay native asks, list snapshots and exact replies in their original order.
     for (const raw of messages) bindForegroundResult(asRecord(asRecord(raw)?.message));
     for (const raw of messages) observeChildDelivery(raw, false, true);
+    return current && delivered;
   };
 
   const bindForegroundResult = (message: Record<string, unknown> | undefined) => {
@@ -2158,15 +2203,24 @@ export function registerSessionSupervisor(
     const callId = message.toolCallId;
     if (live) bindForegroundResult(message);
     const bound = (runId: string) => foregroundChildren.has(runId) || provenance.has(runId);
-    if (tool === "subagent_supervisor" && (live || restoring)) {
+    if ((tool === "subagent_reply" || tool === "subagent_supervisor") && (live || restoring)) {
       const attempted = typeof callId === "string" ? replyCalls.get(callId) : undefined;
       if (typeof callId === "string") replyCalls.delete(callId);
+      // 0.91 returns only a management envelope. Bind its success to the exact call,
+      // never the response text or the absence of a question in subagent_status.
+      if (tool === "subagent_reply" && attempted && message.isError === false && details?.mode === "management" && Array.isArray(details.results)) {
+        for (const asks of childRequests.values()) if (asks.has(attempted)) {
+          if (live && asks.get(attempted) !== "closed") newProjectFact();
+          asks.set(attempted, "closed");
+        }
+        return true;
+      }
       if (message.isError === true && attempted !== undefined) {
         // A refusal is neither a success nor proof of withdrawal. Ask for the native list, not an identical retry.
         for (const asks of childRequests.values()) if (asks.get(attempted) === "owed") asks.set(attempted, "check");
         return true;
       }
-      if (message.isError === false && Array.isArray(details?.pending)) {
+      if (tool === "subagent_supervisor" && message.isError === false && Array.isArray(details?.pending)) {
         // Native `pending`/`list` returns ALL requests in the parent session after pruning expired/withdrawn asks.
         const pending = details.pending.map(asRecord);
         if (!pending.every(row => typeof row?.runId === "string" && typeof row.id === "string" && typeof row.expectsReply === "boolean")) return false;
@@ -2188,6 +2242,7 @@ export function registerSessionSupervisor(
       for (const run of details.runs) {
         const id = asRecord(run)?.runId;
         if (typeof id !== "string" || !childBoundHere(id)) continue;
+        if (live && unavailableChildWakes.get(id) !== "delivered") newProjectFact();
         unavailableChildWakes.set(id, "delivered");
         bound = true;
       }
@@ -2206,6 +2261,7 @@ export function registerSessionSupervisor(
     // has no async START, but its exact launch result can attest its detached ID.
     if (!bound(runId)) return false;
     if (!requests) childRequests.set(runId, requests = new Map());
+    if (live && reply && requests.has(id) && requests.get(id) !== "closed") newProjectFact();
     if (!request) requests.set(id, "closed");
     else if (!requests.has(id)) requests.set(id, "owed");
     return !request || currentAskState(runId, id) === "owed";
@@ -2240,14 +2296,24 @@ export function registerSessionSupervisor(
   };
 
   /** Last resort at actual settlement, never alongside queued work or a wake owner. */
-  const maybeNudgeIdleContinue = (event: unknown, ctx: SupervisorContext, prompt: string): boolean => {
+  const maybeNudgeIdleContinue = (event: unknown, ctx: SupervisorContext, prompt: string, project?: string, level = 0): boolean => {
     if (continuationDisabled || userStopLatched || !isIdle(ctx) || !api.sendMessage) return false;
     const session = sessionIdentity(ctx);
     const sentAt = now();
-    if (session.length > 0 && session === idleNudgeSession && sentAt - lastIdleNudgeAt < IDLE_NUDGE_COOLDOWN_MS) {
-      return false; // cooldown: a nudge was already sent recently for THIS session
+    if (!project && session.length > 0 && session === idleNudgeSession && sentAt - lastIdleNudgeAt < IDLE_NUDGE_COOLDOWN_MS) return false;
+    if (project) {
+      if (!api.appendEntry || !ctx.sessionManager?.getBranch || sameFacts(project)?.ticket) return false;
+      try {
+        requireStreamGeneration(ctx);
+        if (pmControls(ctx)?.progress?.(wakeRequest(), true) !== project) return false;
+      } catch (error) {
+        failStreamRequest(ctx);
+        ctx.ui?.notify(`Cannot verify PM recovery: ${String(error)}`, "error");
+        return false;
+      }
     }
-    const sent = sendRecovery(event, ctx, prompt, "idle");
+    const sent = sendRecovery(event, ctx, prompt, "idle", project, level);
+    if (project && !sent) notify(event); // A scan has no settlement callback to surface a refused send.
     lastIdleNudgeAt = sentAt;
     idleNudgeSession = session;
     if (typeof api.appendEntry === "function") {
@@ -2276,7 +2342,7 @@ export function registerSessionSupervisor(
     currentOwnerRuns.clear();
   };
   /** A host send can be abandoned without a receipt or another settle. Observe once; never replay on expiry. */
-  const sendRecovery = (event: unknown, ctx: SupervisorContext, prompt: string | ChildAsk, kind: "child" | "idle" = "child"): boolean => {
+  const sendRecovery = (event: unknown, ctx: SupervisorContext, prompt: string | ChildAsk, kind: "child" | "idle" = "child", project?: string, level = 0): boolean => {
     if (pendingRecovery) return true;
     if (continuationDisabled || userStopLatched || !isIdle(ctx) || !api.sendMessage) return false;
     const ticket = mintLineageToken();
@@ -2289,7 +2355,8 @@ export function registerSessionSupervisor(
     (timer as { unref?: () => void } | null)?.unref?.();
     pendingRecovery = { ticket, timer }; // the message may arrive synchronously during the send
     try {
-      sendBoundWake(kind, ticket, prompt);
+      if (project) noteQuiet(project, level, ticket);
+      sendBoundWake(kind, ticket, prompt, project);
       return true;
     } catch {
       cancelScheduled(timer);
@@ -2425,7 +2492,13 @@ export function registerSessionSupervisor(
       if (sibling) return verifyWait(event, readyCtx, sibling, records);
       if (!continuationDisabled && !userStopLatched && isTui(readyCtx) && typeof readyCtx.isIdle === "function") {
         if (!isIdle(readyCtx)) return; // a running turn already owns reconciliation
-        if (sendRecovery(event, readyCtx, `[session-supervisor:child-wake] No child wake is confirmed. Do not resubmit or start a competing writer.\n\n${CONTINUATION_GUIDANCE}`)) return;
+        const project = streamActive() && pmControls(readyCtx)?.progress?.(wakeRequest());
+        const prompt = `[session-supervisor:child-wake] No child wake is confirmed. Do not resubmit or start a competing writer.\n\n${continuationGuidance(!!project)}`;
+        if (project) {
+          if (!sameFacts(project) && !hasStreamWait(readyCtx)) maybeNudgeIdleContinue(event, readyCtx, prompt, project);
+          return;
+        }
+        if (sendRecovery(event, readyCtx, prompt)) return;
       }
       notify(event, "unverified-wait");
     };
@@ -2715,13 +2788,22 @@ export function registerSessionSupervisor(
 
   const turnDecision = (last: unknown, ctx: SupervisorContext) => {
     const decision = decisionFor(last, ctx);
+    // A bounded stream correction failed. Do not label this as completion, user
+    // interruption or exhausted authorization. Keep verified wakes and replies live.
+    const held = !!ctx.sessionManager && streamActive() && streamStops.get(ctx.sessionManager) === wakeRequest();
     // An outstanding parent reply is ready work, not a completion wake. Preserve
     // verified user stops and the contact-repair path for unsupported questions.
     const replyDue = !decision.repair && !(decision.stop && decision.marker?.status === "blocked" &&
       parseBlockedDeclaration(decision.marker.payload).form === "user") && blockingChildRequest(ctx);
     const explicitWait = !replyDue && (decision.child || decision.marker?.status === "wait") &&
       !(decision.child && unavailableChildWakes.has(decision.child.id));
-    return { ...decision, stop: decision.stop && !replyDue, replyDue, explicitWait };
+    const project = !streamSummary && streamActive() ? pmControls(ctx)?.progress?.(wakeRequest()) : undefined;
+    const technical = decision.stop && decision.marker?.status === "blocked" && parseBlockedDeclaration(decision.marker.payload).form !== "user";
+    const park = ctx.sessionManager && streamParks.get(ctx.sessionManager);
+    const pause = !!project && !replyDue && !explicitWait && (technical || (!decision.stop &&
+      (park?.quiet === project || !!sameFacts(project))));
+    return { ...decision, stop: decision.stop && !replyDue && !(project && technical), replyDue, explicitWait,
+      held: held && !replyDue && !explicitWait, project, pause };
   };
 
   type Decision = ReturnType<typeof turnDecision> & { gateHold?: string };
@@ -2810,7 +2892,91 @@ export function registerSessionSupervisor(
     } catch (error) { return hold(String(error)); }
   };
 
+  const pmControls = (ctx: SupervisorContext) => {
+    const manager = ctx?.sessionManager, role = manager && streamRoles.get(manager);
+    if (manager && manager === taskContext?.sessionManager && rootSession(ctx) && sessionTranscriptPath(ctx) === currentSessionFile &&
+        role?.role === "pm" && !role.menu) return streamControls.get(manager);
+  };
+  const xdevOwnsTurn = () => !!(pin || objective || enrollment || submitted);
+  const streamActive = () => streamRequestOpen && !xdevOwnsTurn() &&
+    !continuationDisabled && !userStopLatched && !wakeRequestClosed() && sessionTranscriptPath(taskContext) === currentSessionFile;
+  // Provider failure revokes stream coordination, not Oracle provenance or the independent scheduler.
+  const failStreamRequest = (ctx: SupervisorContext) => {
+    if (!streamRequestOpen || streamSummary) return;
+    retireStream("failed");
+    if (!ctx.sessionManager || !streamRoles.has(ctx.sessionManager)) return;
+    try { api.appendEntry?.(STREAM_FAILURE, { session: currentSessionId, request: wakeRequest() }); } catch { /* Live revocation still holds. */ }
+  };
+  const hasStreamWait = (ctx: SupervisorContext) => {
+    const manager = ctx.sessionManager, role = manager && streamRoles.get(manager)?.role;
+    if (!manager || !role || !streamActive()) return false;
+    const wait = streamWaits.get(manager)?.(wakeRequest());
+    return wait === "question" || (role === "pm" && !!wait);
+  };
+  // Pi's terminate:true finishes on a tool result, not an assistant stop. Treat only
+  // the live, selected bus call as settled; all other incomplete batches still veto.
+  const completedTurn = (messages: unknown[], last: unknown, ctx: SupervisorContext) => {
+    if (modelTurnState(messages) === "completed") return true;
+    const park = ctx.sessionManager && streamParks.get(ctx.sessionManager), msg = asRecord(last);
+    if (!park || park.request !== wakeRequest() || streamSummary || msg?.role !== "toolResult" || msg.toolCallId !== park.call) return false;
+    if (!park.quiet) return !!hasStreamWait(ctx);
+    // New facts can invalidate the pause, but losing the project invalidates the certificate.
+    try { if (!streamActive() || !pmControls(ctx)?.progress?.(wakeRequest())) return false; }
+    catch { return false; }
+    const index = messages.findLastIndex(m => asRecord(m)?.role === "assistant");
+    const source = asRecord(messages[index]);
+    if (source?.stopReason !== "toolUse" || !Array.isArray(source.content)) return false;
+    const calls = source.content.filter(c => c.type === "toolCall");
+    const results = messages.slice(index + 1).map(asRecord).filter(r => r?.role === "toolResult");
+    return calls.length > 0 && calls.length === results.length && calls.every((c, i) => c.name === "stream_status" &&
+      results[i]?.toolName === c.name && results[i]?.toolCallId === c.id && results[i]?.isError === false);
+  };
+  const streamContinuation = (raw: unknown) => {
+    const message = asRecord(raw);
+    if (!streamActive() || message?.role !== "custom" || !scopedDeliveryType(message.customType)) return false;
+    // Either extension may see this new ask first. Witnessing an exact ask is idempotent.
+    if (message.customType === "subagent_supervisor_request") return observeChildDelivery(message);
+    return !!projectDelivery(message, true);
+  };
+  // An informational batch cannot finish or continue another request. Recheck at
+  // delivery, not when the bus first selected the reports for its inbox.
+  let streamSummary = false, answerOnly = false;
+  // A provider failure while answering the user loses that reply, not the project it joined.
+  let chatTurn = false;
+  // A journaled display-only notice is not the trigger of the last model turn, including after reload.
+  const displayUpdate = (msg: Record<string, unknown> | undefined) => msg?.role === "custom" && msg.customType === UPDATES && asRecord(msg.details)?.displayOnly === true;
+  const passiveUpdate = (raw: unknown) => {
+    const details = asRecord(asRecord(raw)?.details);
+    return !streamActive() || details?.session !== currentSessionFile || details.request !== wakeRequest();
+  };
+  const canPark = (d: Decision) => !d.gateHold && !d.replyDue && !d.repair && d.marker?.status !== "continue";
+  const passiveSummary = (decision: Decision) => streamSummary && !objective && !pin && !decision.replyDue &&
+    !decision.repair && !decision.explicitWait;
+  const quietHandoff = (ctx: SupervisorContext, marker: DeclaredMarker | null) => {
+    const role = ctx.sessionManager && streamRoles.get(ctx.sessionManager);
+    return role?.role === "stream" && marker?.status === "done";
+  };
+  const handBackToPM = (ctx: SupervisorContext, last: unknown, commit: boolean) => {
+    const manager = ctx.sessionManager, role = manager && streamRoles.get(manager);
+    if (!manager || manager !== taskContext?.sessionManager || role?.role !== "stream" || role.menu || !streamActive() ||
+        compacting || streamHolds.get(manager)?.() || asRecord(last)?.stopReason !== "stop" ||
+        !messageText(last).trim() || userQuestionLines(messageText(last)).length || markerProblemFor(last, null)) return false;
+    const handback = streamHandbacks.get(manager);
+    if (!handback) return false;
+    try {
+      // A lost child wake is not proof that its writer stopped.
+      previousWritersClosed(ctx, wakeRequest());
+      return handback(wakeRequest(), commit);
+    } catch { return false; }
+  };
+  /** Pi gave up retrying a passing provider error while a project or contract is live. */
+  const providerOutage = (messages: unknown, ctx: SupervisorContext) => {
+    if (!Array.isArray(messages) || !ctx.sessionManager || modelTurnState(messages) !== "failed" || !streamActive()) return false;
+    try { return !!streamTransient.get(ctx.sessionManager)?.(messages.findLast(m => asRecord(m)?.role === "assistant"), wakeRequest()); }
+    catch { return false; } // Unverified work stops, as after any other failure.
+  };
   const handleBeforeSettle = (event: unknown, ctx: SupervisorContext) => {
+    if (answerOnly) return;
     const boundary = event as AgentBeforeSettleLike | null;
     if (!isTui(ctx) || boundary === null || typeof boundary !== "object") return;
     ledgerSession = sessionIdentity(ctx) || ledgerSession;
@@ -2818,11 +2984,14 @@ export function registerSessionSupervisor(
     const messages = boundary.context?.contextMessages;
     if (Array.isArray(messages)) for (const message of messages) observeChildDelivery(message);
     const last = Array.isArray(messages) ? lastProjectedMessage(messages, true) : undefined;
-    boundaryVeto = boundary.outcome !== "completed" || !Array.isArray(messages) || modelTurnState(messages) !== "completed";
+    boundaryVeto = boundary.outcome !== "completed" || !Array.isArray(messages) || !completedTurn(messages, last, ctx);
     if (boundary.outcome === "aborted") {
       if (isCompactionAbort(ctx)) { compacting = true; return; }
+      if (streamSummary && !pin && !objective) return;
       latchUserStop();
     }
+    if (boundaryVeto && (streamSummary || (chatTurn && !userStopLatched && boundary.outcome !== "completed")) && !pin && !objective) return;
+    if (boundary.outcome !== "aborted" && providerOutage(messages, ctx)) return; // Settlement keeps the request open.
     let decision: ReturnType<typeof turnDecision>;
     try {
       decision = turnDecision(last, ctx);
@@ -2831,20 +3000,27 @@ export function registerSessionSupervisor(
       notify(event); // Protocol/host failure, not an ordinary missing marker.
       return;
     }
+    if (!boundaryVeto && passiveSummary(decision)) return;
     queuedGateBoundary = !!pin && (hasQueuedOwnership(boundary) || hasPendingMessages(ctx));
-    return withGate(decision, ctx, boundaryVeto || queuedGateBoundary || !!pendingRecovery, ({ marker, stop, repair, replyDue, explicitWait, unverifiedUser, gateHold }) => {
-      if (stop || userStopLatched || boundaryVeto) retireScheduledWakes(ctx, stop || userStopLatched);
+    return withGate(decision, ctx, boundaryVeto || queuedGateBoundary || !!pendingRecovery, gated => {
+      const { marker, stop, repair, replyDue, explicitWait, unverifiedUser, gateHold } = gated;
+      // A project delivery is not final until the native settlement survives veto and abort.
+      if (stop || userStopLatched || boundaryVeto) retireScheduledWakes(ctx, (stop && !gated.project) || userStopLatched,
+        !boundaryVeto && !userStopLatched && stop && marker?.status === "blocked" ? "blocked" : "closed");
       const reminderSent = reconcileAndArm();
       const attention = () => notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
       if (boundaryVeto || userStopLatched || continuationDisabled || stop || wakeRequestClosed()) {
+        if (!boundaryVeto && stop && quietHandoff(ctx, marker)) return;
         attention();
         return;
       }
       if (hasQueuedOwnership(boundary) || hasPendingMessages(ctx) || reminderSent || pendingRecovery) return;
-      if (explicitWait) return; // `agent_settled` verifies or recovers the claim.
-      if (!gateHold && !replyDue && !repair && marker?.status !== "continue" && (hasScheduledWake(ctx) || pendingChildWake(ctx))) return;
+      if (decision.held || explicitWait || gated.pause) return; // `agent_settled` verifies or recovers the claim.
+      if (canPark(gated) &&
+          (hasScheduledWake(ctx) || pendingChildWake(ctx) || hasStreamWait(ctx) || (!marker && handBackToPM(ctx, last, false)))) return;
       const entry = replyDue ? { type: "custom_message" as const, ...boundWake("child", mintLineageToken(), replyDue) }
-        : { ...(repair ? buildRepairEntry(repair) : buildBridgeEntry(marker)), ...(gateHold ? { content: gateHold } : {}), details: { session: currentSessionId, request: wakeRequest() } };
+        : { ...(repair ? buildRepairEntry(repair) : buildBridgeEntry(marker, !!gated.project)), ...(gateHold ? { content: gateHold } : {}),
+          details: { session: currentSessionId, request: wakeRequest(), ...(gated.project ? { project: gated.project } : {}) } };
       const proposal = proposeContinuation(boundary, entry);
       if (proposal === null) attention(); // The host cannot carry a runnable draft.
       else { gateDraft = !!gateHold && !!proposal; return proposal; }
@@ -2920,8 +3096,35 @@ export function registerSessionSupervisor(
    * session gets a terminal notification at all.
    */
   const handleAttention = (event: unknown, ctx: SupervisorContext) => {
-    if (!isTui(ctx)) return;
+    if (!isTui(ctx) || (ctx.sessionManager && streamRoles.get(ctx.sessionManager)?.menu)) return;
     notify(event);
+  };
+
+  const requireStreamGeneration = (ctx: SupervisorContext) => {
+    const marker = ctx.sessionManager?.getBranch?.().findLast(raw => {
+      const entry = asRecord(raw);
+      return entry?.type === "custom" && entry.customType === REQUEST_GENERATION_CUSTOM_TYPE;
+    });
+    const scope = asRecord(asRecord(marker)?.data);
+    if (scope?.version !== 1 || scope.domain !== currentRuntimeInstanceId() || scope.lineage !== lineageToken || scope.generation !== observationEpoch)
+      throw Error("No current request generation on this branch.");
+  };
+
+  const clearStreamHooks = () => {
+    const manager = taskContext?.sessionManager;
+    if (!manager) return;
+    streamRequests.delete(manager);
+    streamCanAsk.delete(manager);
+    streamRechecks.delete(manager);
+    streamStarts.delete(manager);
+    streamContinuations.delete(manager);
+    streamHolds.delete(manager);
+    streamWaitInfo.delete(manager);
+    streamTimers.delete(manager);
+    streamOutages.delete(manager);
+    streamOracle.delete(manager);
+    streamParks.delete(manager);
+    streamStops.delete(manager);
   };
 
   // A new session (startup/reload/new/resume/fork) or tree navigation means any
@@ -2930,6 +3133,66 @@ export function registerSessionSupervisor(
   // reason. Returning `undefined` from `input` is required - Pi swallows the
   // user's prompt on `{action:"handled"}`.
   const handleSessionStart = (event: unknown, ctx: SupervisorContext) => {
+    const reason = (event as { reason?: unknown } | null)?.reason;
+    clearStreamHooks();
+    answerOnly = streamSummary = streamRequestOpen = false;
+    quiet = deliveredTicket = startingTicket = undefined;
+    if (ctx?.sessionManager && rootSession(ctx)) {
+      streamRequests.set(ctx.sessionManager, () => ({ request: wakeRequest(), active: streamActive() }));
+      // Only a committed native start is a new stream request. Custom text alone cannot undo Esc.
+      const manager = ctx.sessionManager;
+      streamStarts.set(manager, () => {
+        if (streamRoles.get(manager)?.role !== "stream" || sessionTranscriptPath(ctx) !== currentSessionFile || xdevOwnsTurn()) return;
+        retireScheduledWakes(ctx);
+        userStopLatched = false;
+        clearObservedRuns(true);
+        notified = false;
+      });
+      streamContinuations.set(ctx.sessionManager, streamContinuation);
+      // A normal stream close is not an interruption. This probe never opens a request.
+      streamCanAsk.set(manager, () => !continuationDisabled && !userStopLatched && !compacting &&
+        !streamHolds.get(manager)?.() && !pendingChildWake(ctx) && streamStops.get(manager) !== wakeRequest() &&
+        sessionTranscriptPath(ctx) === currentSessionFile);
+      streamOutages.set(manager, request => {
+        if (outage?.request !== request || !streamActive() || request !== wakeRequest() || !isIdle(ctx)) return false;
+        if (!compacting && !streamSummary && !boundaryVeto && !pendingRecovery && now() - outage.at >= recheckMinutes[outage.level] * 60_000) {
+          noteOutage(Math.min(recheckMinutes.length - 1, outage.level + 1));
+          sendRecovery(undefined, ctx, idlePrompt(!!pmControls(ctx)), "idle");
+        }
+        return true;
+      });
+      streamRechecks.set(manager, (request, key, quietMs, missed) => {
+        if (!streamActive() || request !== wakeRequest() || !pmControls(ctx) || !key ||
+            compacting || streamSummary || boundaryVeto || streamStops.get(manager) === request ||
+            streamHolds.get(manager)?.() || hasStreamWait(ctx)) return;
+        const prior = sameFacts(key), level = prior?.level ?? 0;
+        const immediate = missed && !prior;
+        const elapsed = prior && level ? Math.min(quietMs, now() - prior.at) : quietMs;
+        if (prior?.ticket || (!immediate && !(elapsed >= recheckMinutes[level] * 60_000))) return;
+        maybeNudgeIdleContinue(undefined, ctx, idlePrompt(true), key, immediate ? 0 : Math.min(recheckMinutes.length - 1, level + 1));
+      });
+      streamOracle.set(ctx.sessionManager, () => {
+        if (streamRoles.get(manager)?.role !== "stream") return;
+        // Called also at settlement, after the close marker but before a new request epoch.
+        for (const run of observedRuns.values()) {
+          if (run.requestEpoch !== observationEpoch || run.sessionUuid !== sessionUuid(currentSessionId) || run.agent !== "oracle") continue;
+          if (readObservedRunEvidence(run, readFile, env.readFile).result) return run.runId;
+        }
+      });
+      streamTimers.set(manager, () => taskTimers.size > 0);
+      streamWaitInfo.set(ctx.sessionManager, () => {
+        if (!streamActive()) return;
+        if (hasScheduledWake(ctx)) return { kind: "scheduled", due: tasks.get(selectedWakeId!)!.nextRunAtMs };
+        const id = childWatch?.runId;
+        if (id && currentOwnerActive(id) && provenanceBelongsToSession(provenance, id, sessionIdentity(ctx))) return { kind: "child" };
+      });
+      streamHolds.set(ctx.sessionManager, () => {
+        if (xdevOwnsTurn()) return "xdev";
+        if (resumeInput) return "stream admission";
+        if (childWatch || pendingRecovery || compactedChildRecovery || hasPendingMessages(ctx)) return "child or continuation";
+        if (selectedSendsThisTurn.size || hasScheduledWake(ctx)) return "scheduled check";
+      });
+    }
     enrollment = undefined;
     objective = undefined;
     if (pin) mountPin();
@@ -2971,7 +3234,6 @@ export function registerSessionSupervisor(
     // `new` | `resume` | `fork`. Only `reload`/`resume` continue the session
     // whose provenance was persisted; `startup`/`new`/`fork` open a different
     // scope and must inherit nothing.
-    const reason = (event as { reason?: unknown } | null)?.reason;
     const continuesSameSession = reason === "reload" || reason === "resume";
     // Unlike general wake trust, an explicitly sealed objective is durable
     // across processes. Admit only its exact branch's last generation. Never
@@ -3119,13 +3381,19 @@ export function registerSessionSupervisor(
         // Delivery receipts and launches must come from the same branch. The
         // projection alone can omit a receipt before the compaction boundary.
         if (restoredRequest) {
+          let streamFailed = false;
           for (const raw of entries) {
             const entry = asRecord(raw), data = asRecord(entry?.data);
             if (entry?.type !== "custom" || data?.session !== currentSessionId || data.request !== wakeRequest()) continue;
             if (entry.customType === INTERRUPTED_REQUEST) userStopLatched = true;
             if (entry.customType === CLOSED_REQUEST) closedWakeRequest = wakeRequest();
+            if (entry.customType === STREAM_FAILURE) streamFailed = true;
+            if (entry.customType === STREAM_OUTAGE) outage = Number.isInteger(data.level) && recheckMinutes[data.level as number] && Number.isSafeInteger(data.at) ? data as typeof outage : undefined;
+            if ((entry.customType === STREAM_RECHECK || entry.customType === STREAM_QUIET) && typeof data.key === "string" &&
+                Number.isSafeInteger(data.at) && typeof data.level === "number" && Number.isInteger(data.level) &&
+                data.level >= 0 && data.level < recheckMinutes.length) quiet = data as Quiet;
           }
-          if (!wakeRequestClosed()) restoreChildDeliveries(entries);
+          if (!wakeRequestClosed()) streamRequestOpen = restoreRequestDeliveries(entries) && !!view?.getBranch && !streamFailed;
         }
       }
     }
@@ -3134,14 +3402,26 @@ export function registerSessionSupervisor(
     const messages = projectedFromView(ctx);
     const last = lastProjectedMessage(messages, true);
     let decision: ReturnType<typeof turnDecision> | undefined;
+    let passive = false, chat = false;
     if (restoredRequest && !userStopLatched && !wakeRequestClosed()) {
       for (const message of messages) observeChildDelivery(message);
       decision = turnDecision(last, ctx);
+      // Passive summaries can end in DONE or BLOCKED while the real objective is still waiting.
+      const trigger = asRecord(messages.findLast(raw => {
+        const m = asRecord(raw); return m?.role === "user" || (m?.role === "custom" && !displayUpdate(m));
+      }));
+      chat = trigger?.customType === CHAT;
+      passive = trigger?.customType === QUESTION || ((trigger?.customType === UPDATES || trigger?.customType === CHAT) && passiveUpdate(trigger));
+      // The bus may attach after us. A quiet entry inhibits legacy stop inference, never grants authority.
+      if (passive || (quiet && streamActive() && decision.marker?.status === "blocked" &&
+          parseBlockedDeclaration(decision.marker.payload).form !== "user")) decision.stop = false;
       if (decision.stop) closedWakeRequest = wakeRequest(); // branches recorded before closure entries existed
     }
     const turn = modelTurnState(messages);
+    const failed = turn === "failed" && !passive && !chat && outage?.request !== wakeRequest();
+    if (failed) streamRequestOpen = false;
     const activeRequest = decision !== undefined && !decision.stop;
-    if (activeRequest) restoreScheduledChecks(ctx, turn);
+    if (activeRequest) restoreScheduledChecks(ctx, failed);
 
     // Reload is not a new request. Restore only a current, non-interrupted wake.
     if (continuesSameSession && isTui(ctx)) {
@@ -3160,6 +3440,7 @@ export function registerSessionSupervisor(
     }
   };
   const handleSessionTree = () => {
+    retireStream("tree changed");
     enrollment = undefined;
     forgetInputs();
     retireScheduledWakes();
@@ -3180,7 +3461,10 @@ export function registerSessionSupervisor(
    * no longer exists. Cancelling leaves any un-notified WAIT un-notified, which
    * is correct - there is no longer a user-visible session to stall.
    */
-  const handleSessionShutdown = () => {
+  const handleSessionShutdown = (event: unknown) => {
+    if (asRecord(event)?.reason !== "reload") retireStream("shutdown");
+    clearStreamHooks();
+    streamRequestOpen = false;
     enrollment = undefined;
     objective = undefined;
     if (pin) mountPin();
@@ -3206,17 +3490,53 @@ export function registerSessionSupervisor(
     tasks = new Map();
   };
 
-  // Native extension commands run before input and have no invoker identity. Keep /xdev
-  // in the source-bearing input path, with an identity token carried to the delivered turn.
+  // Native extension commands run before input and have no invoker identity. Keep
+  // enrollment in the source-bearing path all the way to the delivered turn.
+  const verifyResume = (ctx: SupervisorContext, controls: Controls, previous: string) => {
+    const project = controls.project?.();
+    if (continuationDisabled || xdevOwnsTurn() || preparing ||
+        childWatch || pendingRecovery || compactedChildRecovery || selectedSendsThisTurn.size || !project?.suspended || project.request !== previous || (streamRequestOpen && !project.exited) ||
+        !controls.resume || !controls.canResume?.(previous)) throw Error("Check /streams and the original receipts.");
+    const fenced = () => ctx.sessionManager!.getBranch!().findLast(raw => {
+      const e = asRecord(raw), d = asRecord(e?.data);
+      return e?.type === "custom" && d?.session === currentSessionId && d.request === previous &&
+        (e.customType === CLOSED_REQUEST || e.customType === INTERRUPTED_REQUEST || e.customType === STREAM_FAILURE);
+    });
+    // An exit leaves no closing entry. The bus has already paused that project; end its request the same way as Esc.
+    if (project.exited && !fenced()) {
+      if (wakeRequest() === previous) { streamRequestOpen = false; userStopLatched = true; }
+      api.appendEntry?.(INTERRUPTED_REQUEST, { session: currentSessionId, request: previous });
+    }
+    if (!fenced()) throw Error("Cannot verify the previous request's closure on this branch.");
+    previousWritersClosed(ctx, previous);
+  };
   const observeInput = (raw: unknown, ctx: SupervisorContext): SupervisorHandlerResult | void => {
     const event = asRecord(raw);
+    const paused = typeof event?.text === "string" && !slashCommand.test(event.text) && event.source !== "extension" ? pmControls(ctx) : undefined;
+    if (typeof event?.text === "string" && paused?.project?.()?.suspended) {
+      const previous = paused.project()!.request, images: unknown[] = Array.isArray(event.images) ? [...event.images] : [];
+      try {
+        if (event.streamingBehavior || !isIdle(ctx) || ctx.hasPendingMessages?.() !== false || compacting || resumeInput ||
+            !api.appendEntry || !ctx.sessionManager?.getBranch) throw Error("The PM is busy. Send it again when idle.");
+        verifyResume(ctx, paused, previous);
+        resumeInput = { text: event.text, images, session: currentSessionFile, manager: ctx.sessionManager, controls: paused,
+          previous, generation: wakeRequest() };
+        inputSources.set(images, event.source === "rpc" ? "rpc" : "interactive");
+        inputFence++; notified = false;
+        return { action: "transform", text: event.text, images };
+      } catch (error) {
+        ctx.ui?.notify(`Project still paused: ${error instanceof Error ? error.message : error}`, "warning");
+        paused.hear?.(event.text, images);
+        return { action: "handled" };
+      }
+    }
     if (typeof event?.text === "string" && /^\/xdev(?:\s|$)/.test(event.text)) {
       try {
         if (event.source !== "interactive" || event.streamingBehavior || (event.images !== undefined && !(Array.isArray(event.images) && !event.images.length))) throw Error("Use /xdev from an idle root TUI, without attachments.");
         commandRoot(ctx, true);
         const words = event.text.slice(6);
         if (!words.trim() || words.includes("\0")) throw Error("Use /xdev <original request>.");
-        if (submitted || preparing || enrollment) throw Error("Another enrollment is pending; nothing was submitted.");
+        if (resumeInput || submitted || preparing || enrollment) throw Error("Another enrollment is pending; nothing was submitted.");
         const { repo, route } = projectRoot(ctx.cwd), bound = boundPin(ctx), gate = bound && openGate(bound, env.xdevRoot);
         if (gate || objective) {
           const active = gate ? { repo: gate.goal.repo, objective: gate.goal.request } : objective!;
@@ -3232,17 +3552,16 @@ export function registerSessionSupervisor(
         previousWritersClosed(ctx);
         const images: unknown[] = [];
         submitted = { text: event.text, objective: words, repo, route, session: sessionTranscriptPath(ctx), images };
-        inputSources.set(images, "human");
+        inputSources.set(images, "interactive");
         inputFence++; notified = false;
         // Keep the slash prefix so a request starting with /skill: or another template stays literal.
         return { action: "transform", text: event.text, images };
       } catch (error) { ctx.ui?.notify(String(error), "error"); return { action: "handled" }; }
     }
-    if (event?.source !== "extension") { notified = false; inputFence++; submitted = undefined; }
+    if (event?.source !== "extension") { notified = false; inputFence++; submitted = undefined; resumeInput = undefined; }
     if (typeof event?.text !== "string" || event.streamingBehavior || (event.images !== undefined && !Array.isArray(event.images))) return;
-    const source = event.source === "extension" ? "extension"
-      : event.source === "interactive" || event.source === "rpc" ? "human" : undefined;
-    if (!source) return;
+    const source = event.source;
+    if (source !== "extension" && source !== "interactive" && source !== "rpc") return;
     // Preserve all preceding transforms and every attachment; the copy itself is
     // the token, never an extra image, a hidden string, or a change to a command.
     const images = [...(event.images ?? [])];
@@ -3253,12 +3572,28 @@ export function registerSessionSupervisor(
 
   const handleBeforeAgentStart = (raw: unknown, ctx: SupervisorContext) => {
     const event = asRecord(raw);
+    const type = event?.messageType === "custom" && asRecord(event.message)?.customType;
+    startingTicket = type === BOUND_WAKE_TYPE ? asRecord(event?.message)?.content : undefined;
+    answerOnly = false;
+    if (type === QUESTION || type === ANSWER) {
+      const token = ctx.sessionManager && streamAnswers.get(ctx.sessionManager);
+      if (token && token === asRecord(asRecord(event?.message)?.details)?.token) {
+        answerOnly = type === QUESTION;
+        return;
+      }
+    }
+    streamSummary = (type === UPDATES || type === CHAT) &&
+      !!ctx.sessionManager && streamRoles.get(ctx.sessionManager)?.role === "pm";
+    if (streamSummary) { notified = false; boundaryVeto = false; return; }
     const images = event?.messageType === "user" ? event.images : undefined;
     startingArm = Array.isArray(images) ? armTokens.get(images) : undefined;
     startingInput = Array.isArray(images) ? inputSources.get(images) : undefined;
     startingSlash = submitted && images === submitted.images && event?.prompt === submitted.text && submitted.session === sessionTranscriptPath(ctx) ? submitted : undefined;
-    if (event?.messageType === "user" && startingInput !== "extension") declarePrepare(startingSlash?.route === "intake");
     if (Array.isArray(images)) inputSources.delete(images);
+    const human = startingInput === "interactive" || startingInput === "rpc", controls = human ? pmControls(ctx) : undefined;
+    startingHuman = human && typeof event?.prompt === "string" ? { controls, prompt: event.prompt, images: !!(images as unknown[]).length } : undefined;
+    startingResume = resumeInput && images === resumeInput.images && event?.prompt === resumeInput.text && controls === resumeInput.controls ? resumeInput : undefined;
+    if (event?.messageType === "user" && startingInput !== "extension") declarePrepare(startingSlash?.route === "intake");
     if (event?.messageType === "user" && startingInput !== "extension" && (enrollment || checkRegistered)) {
       // Pi freezes the provider-visible declaration in _prepareRun, before the
       // delivered message. Stage the schema only; execute still needs the pin
@@ -3281,9 +3616,35 @@ export function registerSessionSupervisor(
   };
 
   const handleMessageStart = (event: unknown, ctx: SupervisorContext) => {
+    const message = asRecord(asRecord(event)?.message);
+    if (displayUpdate(message)) return;
+    if (message?.role === "custom" && message.customType === BOUND_WAKE_TYPE && asRecord(message.details)?.project !== undefined) {
+      const trigger = startingTicket !== undefined && startingTicket === message.content;
+      startingTicket = undefined;
+      if (!quiet?.ticket || !currentBoundWake(message, true)) {
+        // Abort only a run this stale ticket started, never the work ahead of it in Pi's queue.
+        if (trigger) { answerOnly = true; ctx.abort?.(); }
+        return;
+      }
+      deliveredTicket = quiet.ticket;
+      noteQuiet(quiet.key, quiet.level);
+    }
     queuedGateBoundary = false;
     gateDraft = false;
-    const message = (event as { message?: { role?: unknown } } | null)?.message;
+    if (message?.role === "custom" && (message.customType === QUESTION || message.customType === ANSWER)) {
+      const token = ctx.sessionManager && streamAnswers.get(ctx.sessionManager);
+      if (token && token === asRecord(message.details)?.token) {
+        streamSummary = answerOnly = message.customType === QUESTION;
+        if (!answerOnly) { boundaryVeto = false; newProjectFact(); }
+      }
+      return;
+    }
+    if (message?.role === "custom" && (message.customType === UPDATES || message.customType === CHAT)) {
+      streamSummary = !ctx.sessionManager || streamRoles.get(ctx.sessionManager)?.role !== "pm" || passiveUpdate(message);
+      chatTurn = message.customType === CHAT;
+      return;
+    }
+    if (message?.role === "user" || message?.role === "custom") streamSummary = chatTurn = false;
     if (observeTaskWake(message)) return;
     if (message?.role === "toolResult") noteChildActivity();
     if (observeChildDelivery(message, true)) {
@@ -3292,26 +3653,55 @@ export function registerSessionSupervisor(
       return;
     }
     if (message?.role !== "user") return;
-    noteSession(ctx);
-    ledgerSession = sessionIdentity(ctx) || ledgerSession;
-    const source = startingInput;
-    const arm = enrollment, slash = submitted;
-    if (source !== "extension") { enrollment = undefined; submitted = undefined; }
-    startingInput = undefined;
+    const source = startingInput, arm = enrollment, slash = submitted, resume = resumeInput;
+    // Pi appends size hints to the text of a prompt with images.
+    const delivered = messageText(message);
+    const intact = !!startingHuman && (delivered === startingHuman.prompt || (startingHuman.images && delivered.startsWith(`${startingHuman.prompt}\n\n`)));
+    const interactive = (source === "interactive" || source === "rpc") && intact && startingHuman!.controls === pmControls(ctx);
+    const human = interactive ? startingHuman?.controls : undefined;
+    const exact = resume && resume === startingResume && resume.controls === human && resume.manager === ctx.sessionManager &&
+      resume.session === currentSessionFile;
+    startingInput = startingHuman = startingResume = undefined;
+    if (source !== "extension") { enrollment = undefined; submitted = undefined; resumeInput = undefined; }
+    if (resume) {
+      try {
+        if (!exact || pin || objective || arm || slash || preparing || compacting || ctx.signal?.aborted || ctx.hasPendingMessages?.() !== false ||
+            resume.generation !== wakeRequest()) throw Error("Interactive Stream input did not match the delivered request or live PM.");
+        verifyResume(ctx, resume.controls, resume.previous);
+      } catch (error) { ctx.ui?.notify(String(error), "error"); ctx.abort?.(); return; }
+    }
     // A bare user message from Pi's streaming queues has no source token. It can
     // replace the objective but cannot claim old authority or undo an interruption.
+    if (resume) {
+      // Close the old wake generation exactly once, without retiring the project.
+      streamRequestOpen = false;
+      if (!wakeRequestClosed() && wakeRequest() === resume.previous) retireScheduledWakes(ctx, true);
+    } else if (source !== "extension") {
+      const controls = pmControls(ctx);
+      if (controls?.project?.()?.suspended) controls.retire("replaced");
+      else retireStream("replaced");
+    }
+    noteSession(ctx);
+    ledgerSession = sessionIdentity(ctx) || ledgerSession;
     if (source !== "extension" || (wakeRequestClosed() && !userStopLatched)) {
       retireScheduledWakes(ctx);
-      if (source === "human") userStopLatched = false;
-      clearObservedRuns();
+      if (source === "interactive" || source === "rpc") userStopLatched = false;
+      clearObservedRuns(source !== "extension");
     }
     boundaryVeto = false;
     notified = false;
     resetReminderTurn();
     cancelWaitVerification();
+    try {
+      if (resume) { requireStreamGeneration(ctx); resume.controls.resume!(resume.previous, wakeRequest(), delivered); return; }
+      human?.replaceHuman?.();
+    } catch (error) {
+      failStreamRequest(ctx);
+      ctx.ui?.notify(`Stream admission failed: ${String(error)}`, "error"); ctx.abort?.(); return;
+    }
     if (slash && source !== "extension") {
       try {
-        if (source !== "human" || slash !== startingSlash || slash.session !== currentSessionId || !rootSession(ctx) ||
+        if (source !== "interactive" || slash !== startingSlash || slash.session !== currentSessionId || !rootSession(ctx) ||
             deliveredUserText({ type: "message", message }) !== slash.text) throw Error("Original interactive /xdev input did not match the delivered request");
         const i: Intake = { repo: slash.repo, session: slash.session, request: wakeRequest(), objective: slash.objective, run: randomUUID(), route: slash.route };
         createWorkspace(i); api.appendEntry!(INTAKE_ENTRY, i); objective = i; declarePrepare(i.route === "intake");
@@ -3323,7 +3713,7 @@ export function registerSessionSupervisor(
     }
     if (!arm || source === "extension") return;
     const session = sessionTranscriptPath(ctx), request = wakeRequest(), fence = inputFence;
-    if (source !== "human" || arm !== startingArm || arm.session !== session || !rootSession(ctx) || deliveredUserText({ type: "message", message }) !== arm.config.request) {
+    if (source !== "interactive" || arm !== startingArm || arm.session !== session || !rootSession(ctx) || deliveredUserText({ type: "message", message }) !== arm.config.request) {
       declareCheck(false);
       ctx.ui?.notify("Enrollment canceled: the next delivered human request must match the verbatim contract exactly.", "error");
       ctx.abort?.();
@@ -3337,6 +3727,8 @@ export function registerSessionSupervisor(
   };
 
   const handleSettled = (event: unknown, ctx: SupervisorContext) => {
+    deliveredTicket = undefined;
+    if (answerOnly) { answerOnly = streamSummary = false; return; }
     noteSession(ctx);
     const aborted = (event as { aborted?: boolean } | null)?.aborted === true;
     if (aborted && isCompactionAbort(ctx)) {
@@ -3352,20 +3744,42 @@ export function registerSessionSupervisor(
     const messages = projectedFromView(ctx);
     for (const message of messages) observeChildDelivery(message);
     const last = lastProjectedMessage(messages, true);
+    const failed = modelTurnState(messages) === "failed", chat = chatTurn && !aborted;
+    chatTurn = false;
+    if (!pin && !objective && (streamSummary ? aborted || boundaryVeto || failed : chat && failed)) {
+      streamSummary = boundaryVeto = false; reconcileAndArm(); return;
+    }
     if (aborted) latchUserStop();
+    if (failed && !aborted && providerOutage(messages, ctx)) {
+      const known = outage?.request === wakeRequest();
+      noteOutage(known ? outage!.level : 0);
+      boundaryVeto = false;
+      reconcileAndArm(); cancelWaitVerification();
+      if (!known) notify(event);
+      return;
+    }
+    if (outage && !failed) noteOutage();
     let decision: ReturnType<typeof turnDecision>;
     try {
       decision = turnDecision(last, ctx);
     } catch {
+      failStreamRequest(ctx);
       cancelWaitVerification();
       notify(event);
       return;
     }
-    const veto = boundaryVeto || aborted || userStopLatched || modelTurnState(messages) !== "completed";
+    const veto = boundaryVeto || aborted || userStopLatched || !completedTurn(messages, last, ctx);
+    if (veto && !userStopLatched) failStreamRequest(ctx);
+    const passive = passiveSummary(decision);
+    streamSummary = false;
+    if (!veto && passive) { reconcileAndArm(); return; }
     if (queuedGateBoundary && !veto) return; // Pi may already be draining the replacement; its delivery owns this boundary.
-    return withGate(decision, ctx, veto || !!pendingRecovery, ({ marker, stop, repair, replyDue, explicitWait, child, unverifiedUser, gateHold }) => {
+    return withGate(decision, ctx, veto || !!pendingRecovery, gated => {
+      const { marker, stop, repair, replyDue, explicitWait, child, unverifiedUser, gateHold } = gated;
       // Pi is idle by now. Retire this turn's bookings before the pump can submit a due check.
-      if (stop || veto) retireScheduledWakes(ctx, stop || aborted || userStopLatched);
+      if (stop || veto) retireScheduledWakes(ctx, stop || aborted || userStopLatched,
+        veto ? "failed" : marker?.status === "blocked" ? "blocked" : gated.project && marker?.status === "done" ? "delivered" : "closed");
+      if (!veto && gated.pause && gated.project && !sameFacts(gated.project)) noteQuiet(gated.project);
       const reminderSent = reconcileAndArm();
       boundaryVeto = false;
       if (veto || stop || continuationDisabled || wakeRequestClosed()) {
@@ -3373,7 +3787,7 @@ export function registerSessionSupervisor(
       } else {
         if (pendingRecovery) return;
         if (hasPendingMessages(ctx) || reminderSent) { cancelWaitVerification(); return; }
-        const mayPark = !gateHold && !replyDue && !repair && marker?.status !== "continue";
+        const mayPark = canPark(gated);
         if (mayPark && hasScheduledWake(ctx)) { cancelWaitVerification(); return; }
         const proof = explicitWait ? child : mayPark ? pendingChildWake(ctx) : null;
         if (proof || explicitWait) {
@@ -3381,10 +3795,17 @@ export function registerSessionSupervisor(
           return;
         }
         cancelWaitVerification();
-        if (gateHold && gateDraft) return;
+        if ((mayPark && hasStreamWait(ctx)) || (gateHold && gateDraft)) return;
+        if (decision.held) { failStreamRequest(ctx); notify(event); return; }
+        if (gated.pause) return;
+        if (mayPark && !marker && handBackToPM(ctx, last, true)) {
+          retireScheduledWakes(ctx, true);
+          return;
+        }
         if (replyDue ? sendRecovery(event, ctx, replyDue)
-          : maybeNudgeIdleContinue(event, ctx, gateHold ?? (repair ? buildRepairEntry(repair).content : IDLE_CONTINUE_PROMPT))) return;
+          : maybeNudgeIdleContinue(event, ctx, gateHold ?? (repair ? buildRepairEntry(repair).content : idlePrompt(!!gated.project)), gated.project)) return;
       }
+      if (!veto && stop && quietHandoff(ctx, marker)) return;
       notify(event, unverifiedUser ? "unverified-escalation" : "attention", markerProblemFor(last, marker));
     });
   };
@@ -3485,7 +3906,15 @@ export function registerSessionSupervisor(
   api.on("tool_execution_start", observeChildCall);
   api.on("agent_before_settle", handleBeforeSettle);
   api.on("ui_prompt_start", handleAttention);
-  api.on("agent_settled", handleSettled);
+  api.on("agent_settled", (event, ctx) => {
+    const settle = ctx?.sessionManager && streamSettles.get(ctx.sessionManager);
+    const request = wakeRequest();
+    const result = handleSettled(event, ctx);
+    if (!settle) return result;
+    if (result instanceof Promise) return result.finally(() => settle(request));
+    settle(request);
+    return result;
+  });
 }
 
 /** Read the session branch, for events that carry no context of their own. */

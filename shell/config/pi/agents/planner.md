@@ -4,9 +4,8 @@ description: Read-only Planning specialist for exceptional unresolved strategic 
 tools: read, grep, find, ls, contact_supervisor
 acceptanceRole: read-only
 async: true
-model: gpt-6.2-astra
+model: gpt-6.3-astra
 thinking: xhigh
-advertise: true
 systemPromptMode: replace
 inheritProjectContext: true
 inheritGlobalContext: false

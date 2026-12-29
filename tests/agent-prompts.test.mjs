@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
+import workerLaunch from "../shell/config/pi/extensions/worker-launch.ts";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const paths = {
@@ -45,6 +46,21 @@ const keys = (o, required, optional = []) => {
 const array = (v) => assert.ok(Array.isArray(v));
 const positive = (v) => assert.ok(Number.isInteger(v) && v > 0);
 const enumValue = (v, allowed) => assert.ok(allowed.includes(v), `invalid enum ${v}`);
+
+test("Pi separates project coordination from a stream's engineering route", () => {
+  const policy = files.pp.split("\n").find(line => line.startsWith("Coordinating Pi streams"));
+  assert.match(policy, /parent-only.*PM.*outcomes.*integration/);
+  assert.match(policy, /independent Pi parent.*planning.*technical decisions.*Worker.*Oracle.*Planner/);
+  assert.match(policy, /Only the PM delegates outcomes.*stream_send.*Streams and PM exchange known facts directly.*stream_message.*never instructions, authority or acceptance/);
+  assert.match(policy, /live project channel.*`inform`.*once.*without a reply.*`ask`.*immediately.*Don't resend.*automatic final report/);
+  assert.match(policy, /Verify facts before use.*project decisions to the PM/);
+  assert.match(files.pp, /live stream PM project.*technical blockers pause.*verified user dependency suspends/);
+  assert.match(files.coordination, /live stream PM recheck.*independent work.*original receipts.*acceptance alone is not delivery.*Silence never proves a writer stopped or resets route limits/);
+  assert.match(files.coordination, /observation error.*service refusal.*confirmed absence.*authorized source.*P19/i);
+  assert.match(files.coordination, /PM evidence:.*required now.*supplier.*try.*equivalent evidence.*attempt.*error.*release/i);
+  assert.match(policy, /streams replace Workers.*Streams keep Worker-first.*review.*contact.*approval.*STATUS/);
+  assert.doesNotMatch(files.pp, /track_|\btracks?\b|\bTeams?\b/i);
+});
 
 function assignment(v) {
   keys(v, ["lane", "identity", "policyRefs", "basis", "state", "request"]);
@@ -649,7 +665,7 @@ test("restored any-route, material-choice, dispatch-scope and clarification duti
 
 test("Pi's complete authorization exceptions agree before any policy load; OpenCode keeps its read boundary", () => {
   const effects = [
-    'mutating or disrupting staging/production or other shared operational resources, provisioning paid capacity, or exceeding a stated budget',
+    'mutating or disrupting staging/production or other shared operational resources, or exceeding a stated budget',
     'any publication or deployment, or sending data outside its permitted audience',
     'changing privileges or persistent settings that take effect user-wide or machine-wide',
     'destroying shared data, irreversibly deleting or overwriting retained data, or acting destructively on an unidentified target',
@@ -665,6 +681,16 @@ test("Pi's complete authorization exceptions agree before any policy load; OpenC
   }
   assert.match(files.pp, /Only you execute a protected effect[^.]*grant covering its target and limits\. A missing grant blocks only that effect/);
   assert.match(files.pw, /Only the parent executes those effects, even with a grant\. Hand back that step; continue unaffected work/);
+  for (const prompt of [files.pp, files.pw, p2]) {
+    assert.match(prompt, /In Pi, proceed by default with all in-scope non-destructive work.*not an allowlist/);
+    assert.match(prompt, /queries, starting or provisioning development clusters and GPU training, including larger samples/);
+    assert.match(prompt, /cost alone is not a permission boundary.*explicit limits and protected effects still apply/i);
+    assert.match(prompt, /never re-ask for covered work across methods, scale, streams, handoffs or resumes/i);
+    assert.match(prompt, /category covers in-scope variations.*pilot is not a cap.*explicit sample cap binds.*never renew a temporary grant/i);
+  }
+  assert.match(files.pp, /one scoped question at intake.*I4.*never a blanket go-ahead/i);
+  assert.match(rule(files.coordination, 'I5'), /In Pi.*one scoped authorization question at intake.*I4.*I9.*not per stream or step/);
+  assert.match(p2, /OpenCode protects all paid provisioning/);
   assert.match(p2, /OpenCode additionally reserves identified staging\/production reads for its parent/);
   assert.match(p3, /In Pi, an ordinary read on existing authorized compute does not by itself require a new grant or cost check/);
   assert.match(p3, /For destructive database work, use existing project config or specific user instruction.*localhost alone is not evidence.*contrary restriction or sign of retained data.*may migrate, reset, rebuild and reseed.*without a separate grant/);
@@ -709,6 +735,7 @@ test('only a named readiness decision binds the on-demand reference, including f
   assert.match(flat(files.xdev), /one final whole-state Review.*local acceptance.*not production readiness/);
   assert.match(flat(files.xdev), /do not open local todos for a hypothetical later release/i);
   assert.match(flat(files.review), /one grouped STATIC\/DESIGN pass.*without a delivery gate/i);
+  assert.match(flat(files.po), /security blocker.*current.*material consequence.*binding requirement.*future hardening.*advice/i);
 });
 
 test("the gate follows the next action; a future claim or one unsuitable reader cannot stop unrelated work", () => {
@@ -1225,10 +1252,11 @@ test("Worker budgets cover a verifiable slice; a checkpoint or timeout does not 
   assert.match(files.pp, /Read execution and `agents\/references\/coordination.md` before parallel\/long dispatch/);
   const parent = flat(files.coordination.split('## Pi parent: parallel work, long runs and recovery')[1]), worker = flat(files.pw);
   assert.match(files.pp, /pushed blocking request from a live child needs a reply, not another wait/i);
-  assert.match(parent, /blocking supervisor request.*replyTo: requestId.*permitted facts or an in-scope decision.*same child to return partial work.*not a new dispatch, WAIT or user escalation/i);
-  assert.match(parent, /30-minute default.*whole run, not idle time.*deadline and its checkpoint timer both pause.*resume when the blocking call ends.*headless parent's wait is separate/);
+  assert.match(parent, /blocking supervisor request.*subagent_reply\(\{ replyTo: requestId, message \}\).*permitted facts or an in-scope decision.*same child to return partial work.*not a new dispatch, WAIT or user escalation/i);
+  assert.match(parent, /interactive background runs get a 30-minute check-in, not a deadline.*Foreground and headless single-child runs default to 30 minutes/);
+  assert.match(parent, /whole run, not idle time.*deadline and its checkpoint timer both pause.*resume when the blocking call ends.*headless parent's wait is separate/);
   assert.match(parent, /split oversized work at verifiable handoff points/);
-  assert.match(parent, /indivisible.*options\.timeoutMs.*expected duration plus setup and handoff/);
+  assert.match(parent, /indivisible.*top-level `timeoutMs`.*expected duration plus setup and handoff/);
   assert.match(parent, /options\.checkpointBeforeDeadlineMs.*best-effort.*not an extension/);
   assert.match(parent, /timeout ends the child run, not the objective.*confirm the previous writer stopped before replacement/);
   assert.match(parent, /only the unfinished scope.*do not retry the same scope and budget unchanged/);
@@ -1257,7 +1285,8 @@ test("the default agent answers immediate questions and delegates bounded work w
 test("a routine code change goes to one Worker, not inline or through Planning", () => {
   const routing = flat(files.pp);
   assert.match(routing, /if delegation is forbidden, do the work yourself/i);
-  assert.match(routing, /If `subagent` is unavailable, call `subagents_enable\(\{\}\)` once if offered, then launch/i);
+  assert.match(routing, /Use `subagent` directly.*If unavailable, report the launch limitation and continue unaffected work/i);
+  assert.doesNotMatch(routing + files.coordination, /subagents_enable|subagent_supervisor\(|options\.timeoutMs/);
   assert.match(routing, /\bKeep Worker async\b/);
   for (const brief of [routing, files.execution]) {
     assert.match(brief, /deliverable (?:and|\+) finish line[^\n]*working directory, needed inputs and actual restrictions[^\n]*evidence to return/i);
@@ -1478,7 +1507,6 @@ description: ${description}
 tools: read, grep, find, ls, contact_supervisor
 acceptanceRole: read-only
 async: true
-advertise: true
 systemPromptMode: replace
 inheritProjectContext: true
 inheritGlobalContext: false
@@ -1490,7 +1518,6 @@ description: Delivers bounded research, summaries, investigation, implementation
 tools: read, grep, find, ls, bash, edit, write, resolve-library-id, query-docs, contact_supervisor
 subagentOnlyExtensions: ../extensions/worker-launch.ts
 async: true
-advertise: true
 systemPromptMode: replace
 inheritProjectContext: true
 inheritGlobalContext: false
@@ -1527,7 +1554,7 @@ ${editing ? `  - action: edit
 ---`;
 test("configured Pi reasoning models support their advertised inputs and effort levels", () => {
   const models = JSON.parse(read("shell/config/pi/models.json")).providers.litellm.models;
-  for (const [id, name] of [["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.1-terra", "GPT-6.1 Terra"]]) {
+  for (const [id, name] of [["gpt-6.3-astra", "GPT-6.3 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.1-terra", "GPT-6.1 Terra"]]) {
     const matching = models.filter((model) => model.id === id);
     assert.equal(matching.length, 1, `${id} must be registered exactly once`);
     assert.deepEqual(matching[0], { id, name, api: "openai-responses", reasoning: true,
@@ -1546,7 +1573,7 @@ test("Pi defaults the parent to DeepSeek V4.1 Flash and keeps specialist model p
   assert.equal(parent?.thinkingLevelMap[settings.defaultThinkingLevel], "max");
   assert.equal(settings.subagents.disableBuiltins, true);
   for (const [key, model, thinking] of [
-    ["planner", "gpt-6.2-astra", "xhigh"], ["po", "gpt-6.2-sol", "xhigh"], ["pw", "DeepSeek-V4.1-Flash", "max"],
+    ["planner", "gpt-6.3-astra", "xhigh"], ["po", "gpt-6.2-sol", "xhigh"], ["pw", "DeepSeek-V4.1-Flash", "max"],
   ]) {
     assert.equal(files[key].match(/^model: (.+)$/m)[1], model);
     assert.equal(files[key].match(/^thinking: (.+)$/m)[1], thinking);
@@ -1554,21 +1581,26 @@ test("Pi defaults the parent to DeepSeek V4.1 Flash and keeps specialist model p
   }
 });
 
-test("Pi exposes three child roles and uses role names throughout its active prompts and shared skills", () => {
+test("Pi allows three direct child roles and uses role names throughout its active prompts and shared skills", () => {
   const dir = "shell/config/pi/agents/";
   const settings = JSON.parse(read("shell/config/pi/settings.json")).subagents;
   const definitions = readdirSync(new URL(`../${dir}`, import.meta.url)).filter((f) => f.endsWith(".md"));
-  // The verifier is private in its own definition. Only the retained legacy role may use an override.
   const retained = definitions.includes("fixer.md");
-  assert.deepEqual(settings.agentOverrides ?? {}, retained ? { fixer: { advertise: false } } : {});
+  assert.deepEqual(settings.agentOverrides ?? {}, {});
   if (retained) {
     const role = read(dir + "fixer.md");
     assert.doesNotMatch(role, /agent-review/);
     assert.match(role, /exact bound `agents\/references\/execution\.md`/);
-    assert.equal(createHash("sha256").update(role).digest("hex"), "0365666ec9098d4f01a5bc184267117848896ec39bba8013f9e0c73aa49a451f");
+    assert.equal(createHash("sha256").update(role).digest("hex"), "3308c131b29990a68da9af69dd528681ed4529ed9a3bc574088d42d63d94797b");
   }
   assert.deepEqual(definitions.sort(), ["oracle-delivery.md", "oracle.md", "planner.md", "worker.md", ...(retained ? ["fixer.md"] : [])].sort());
-  const active = definitions.filter((f) => settings.agentOverrides?.[f.slice(0, -3)]?.advertise !== false && /^advertise: true$/m.test(read(dir + f)));
+  // pi-subagents lists all enabled definitions. The launch hook decides which ones the parent may start.
+  let guard;
+  workerLaunch({ on(event, handler) { if (event === "tool_call") guard = handler; } });
+  const active = definitions.filter(f => {
+    const input = { agent: read(dir + f).match(/^name: (.+)$/m)[1], task: "Bounded assignment" };
+    return !guard({ toolName: "subagent", input })?.block;
+  });
   assert.deepEqual(active.sort(), ["oracle.md", "planner.md", "worker.md"]);
   const sources = [paths.pp, ...active.map((f) => dir + f)];
   for (const root of [dir + "references/", dir + "templates/", "skills/agent-review/", "skills/xdev/"]) {
@@ -1587,10 +1619,12 @@ test("the private DELIVERY rubric stands alone and returns only the canonical re
   assert.deepEqual(Object.fromEntries(header.split("\n").map(line => line.split(/: */))), {
     name: "oracle-delivery", description: "Private packet-only DELIVERY assessor for an enrolled unit.",
     tools: "", extensions: "", acceptanceRole: "read-only", async: "true", model: "gpt-6.2-sol", thinking: "xhigh",
-    advertise: "false", defaultContext: "fresh", systemPromptMode: "replace", inheritProjectContext: "false",
+    systemPromptMode: "replace", inheritProjectContext: "false",
     inheritGlobalContext: "false", inheritSkills: "false",
   });
   assert.doesNotMatch(body, /agents\/references\/|agent-review\/|oracle-input-assessment|ORACLE_ASSIGNMENT|ALREADY VERIFIED/);
+  assert.match(body, /only assignment is the supplied JSON packet/);
+  assert.match(body, /Do not read files, use tools, contact anyone, repair the candidate or accept a different lane/);
   assert.match(body, /cannot serve as an Input assessment/);
   const records = examples(body); assert.equal(records.length, 1);
   const [record] = records; review(record, record, ["<criterionId>"]);

@@ -1,6 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { asRecord, MAX_RESULT_ARTIFACT_BYTES } from "./protocol.ts";
-import { taskOccurrenceEnvelope } from "./ids.ts";
 
 /**
  * Persisted-transcript reading and the process-wide runtime instance identity.
@@ -15,47 +14,6 @@ export type ReadFile = (path: string) => string | null;
 
 /** The most-recent bytes of a session transcript read for confirmation. */
 export const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
-
-/**
- * Worst-case serialized bytes one UTF-16 code unit of transcript text can cost.
- *
- * `JSON.stringify` escapes a control character (and `"`/`\\`) to `\uXXXX`, which
- * is SIX bytes per code unit; a valid non-ASCII code unit is emitted raw and
- * UTF-8 encodes to at most three bytes (an astral pair, two code units, to four).
- * SIX is therefore the per-code-unit worst case, so `6 * text.length` is a
- * conservative upper bound on the serialized row's UTF-8 byte length.
- */
-export const TRANSCRIPT_ROW_WORST_CASE_BYTES_PER_CODE_UNIT = 6;
-
-/** Fixed JSON key/framing overhead of one persisted transcript row. */
-const TRANSCRIPT_ROW_FIXED_OVERHEAD_BYTES = 512;
-
-/**
- * A conservative WORST-CASE bound on the serialized transcript-row bytes for an
- * injected reminder prompt.
- *
- * The host persists a delivered message as a JSONL row that wraps the injected
- * text in a JSON object (`{type:"message", message:{role:"user", content:[{
- * type:"text", text:<injected>}]}}`), so the row can expand well beyond the
- * prompt's own length: every code unit may escape to six bytes and the row adds
- * fixed key framing. `transcriptConfirmsDelivery` reads only the last
- * `TRANSCRIPT_TAIL_BYTES` of the transcript and SKIPS a line it cannot
- * `JSON.parse`, so a delivery row that begins BEFORE the tail window can NEVER be
- * positively correlated and its occurrence would re-send forever. This bound is
- * therefore computed when a reminder is created to REJECT an oversized task
- * BEFORE it is accepted, persisted, or armed (see the `schedule_task` tool).
- */
-export function worstCaseTaskRowBytes(taskId: string, prompt: string): number {
-  // The injected text is the correlation envelope + "\n" + the prompt. The
-  // occurrence id is opaque but bounded (`oc-` + 32 hex), so use its maximum
-  // width to stay conservative regardless of the id minted at arm time.
-  const envelope = taskOccurrenceEnvelope(taskId, `oc-${"f".repeat(32)}`);
-  const text = `${envelope}\n${prompt}`;
-  return (
-    text.length * TRANSCRIPT_ROW_WORST_CASE_BYTES_PER_CODE_UNIT +
-    TRANSCRIPT_ROW_FIXED_OVERHEAD_BYTES
-  );
-}
 
 /**
  * Read the TAIL of a persisted session transcript, or null when unreadable.
@@ -118,42 +76,6 @@ export function deliveredUserText(entry: unknown): string | undefined {
   if (typeof text === "string" && text.length > 0) return text;
 }
 
-export function deliveredUserTexts(transcript: string | null): Set<string> {
-  const texts = new Set<string>();
-  for (const entry of transcriptRows(transcript)) {
-    const text = deliveredUserText(entry);
-    if (text !== undefined) texts.add(text);
-  }
-  return texts;
-}
-
-/** Require the complete firing prompt, not just its correlation envelope. */
-export function transcriptConfirmsDelivery(transcript: string | null, expected: string): boolean {
-  return deliveredUserTexts(transcript).has(expected);
-}
-
-/**
- * Confirm delivery of an occurrence against EITHER accepted envelope rendering:
- * the current one, or the immediately previous one retained for upgrade
- * compatibility.
- *
- * Both renderings are built from the SAME task id, occurrence id, and stored
- * prompt, so accepting the legacy form cannot confirm a different occurrence or a
- * different payload. Only these two COMPLETE renderings qualify; a prefix,
- * substring, quoted copy, or appended text still fails, because each check is the
- * existing exact-equality matcher. Confirmation remains proof of DELIVERY, not of
- * work completion: a historical occurrence that was delivered but merely echoed
- * must not automatically execute again.
- */
-export function transcriptConfirmsDeliveryEither(
-  transcript: string | null,
-  current: string,
-  legacy: string,
-): boolean {
-  const delivered = deliveredUserTexts(transcript);
-  return delivered.has(current) || delivered.has(legacy);
-}
-
 /**
  * Filesystem reader used in production; any failure resolves to null.
  *
@@ -213,7 +135,6 @@ export function readJsonArtifact(path: string, readFile: ReadFile): Record<strin
 export function isAbsolutePath(path: unknown): path is string {
   return typeof path === "string" && path.startsWith("/");
 }
-
 
 /**
  * An async run this extension personally witnessed start, kept in the ledger.
@@ -350,7 +271,6 @@ function mintRuntimeInstanceId(): string {
 }
 
 const runtimeIdHost = globalThis as unknown as Record<string, unknown>;
-
 
 /**
  * Process-stable id storage.

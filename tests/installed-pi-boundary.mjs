@@ -1,5 +1,5 @@
 // Opt-in macOS test: node tests/installed-pi-boundary.mjs [--strict-retirement]
-// The default checks compatibility with a hidden retained definition, NOT retirement.
+// The default checks launch restrictions on a discoverable retained definition, NOT retirement.
 // Uses installed packages read-only; set PI_SDK_ROOT / PI_NPM_MODULES for nonstandard installs.
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
@@ -17,7 +17,7 @@ const json = path => JSON.parse(fs.readFileSync(path, 'utf8'));
 const load = path => import(pathToFileURL(path).href);
 const roles = ['oracle', 'planner', 'worker'];
 const privateRole = 'oracle-delivery';
-const expectedPiVersion = '1.7.0';
+const supportedPi = ['1.10.0', '1.11.0'];
 const args = process.argv.slice(2);
 const strict = args.includes('--strict-retirement');
 const inside = args[0] === '--isolated';
@@ -42,16 +42,16 @@ function runIsolated() {
   assert.equal(typeof registerHooks, 'function', 'Requires Node with module.registerHooks');
   const sdk = sdkRoot(), modules = fs.realpathSync(process.env.PI_NPM_MODULES ?? join(homedir(), '.pi/agent/npm/node_modules'));
   const src = join(repo, 'shell/config/pi');
-  for (const [root, name, version] of [[sdk, '@earendil-works/pi-coding-agent', expectedPiVersion], [join(modules, 'pi-subagents'), 'pi-subagents', '0.90.0']]) {
-    const pkg = json(join(root, 'package.json'));
-    assert.equal(`${pkg.name}@${pkg.version}`, `${name}@${version}`, `Unsupported installed boundary; requires ${name}@${version}`);
-  }
+  const host = json(join(sdk, 'package.json')), plugin = json(join(modules, 'pi-subagents/package.json'));
+  assert.equal(host.name, '@earendil-works/pi-coding-agent');
+  assert.ok(supportedPi.includes(host.version), `Unsupported installed Pi ${host.version}`);
+  assert.equal(`${plugin.name}@${plugin.version}`, 'pi-subagents@0.91.0');
   const packages = json(join(src, 'settings.json')).packages.map(spec => {
     assert.ok(spec.startsWith('npm:'), `Unsupported Pi package source: ${spec}`);
     const pkg = json(join(modules, spec.slice(4), 'package.json'));
     return `${pkg.name}@${pkg.version}`;
   });
-  console.log(`Pi ${expectedPiVersion}; ${packages.join(', ')}; ${process.version}; ${strict ? 'strict retirement' : 'retained compatibility (NOT retirement)'}`);
+  console.log(`Pi ${host.version}; ${packages.join(', ')}; ${process.version}; ${strict ? 'strict retirement' : 'retained compatibility (NOT retirement)'}`);
   const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'pi-boundary-')));
   try {
     const cfg = join(root, 'config'), cwd = join(root, 'project'), home = join(root, 'home'), temp = join(root, 'tmp');
@@ -94,7 +94,12 @@ async function checkInstalled() {
   registerHooks({ resolve: (name, ctx, next) => aliases[name] ? { url: pathToFileURL(aliases[name]).href, shortCircuit: true } : next(name, ctx) });
   const { loadHostPiCodingAgent, createDefaultChildSessionFactory } = await sub('runs/shared/child-session');
   const pi = await loadHostPiCodingAgent();
-  assert.equal(pi.VERSION, expectedPiVersion);
+  assert.equal(pi.VERSION, json(join(sdk, 'package.json')).version);
+  const { coreFronts } = await sub('extension/core-tools');
+  const fronts = new Map(coreFronts().map(front => [front.name, front]));
+  const { flattenSubagentToolOptions } = await sub('extension/subagent-options');
+  const launchParams = input => flattenSubagentToolOptions(Object.fromEntries(
+    Object.entries(fronts.get('subagent').call(input)).filter(([, value]) => value !== undefined)));
   const { AuthStorage } = await load(join(sdk, 'dist/core/auth-storage.js'));
   const offlineRuntime = () => pi.ModelRuntime.create({ credentials: AuthStorage.inMemory(), allowModelNetwork: false });
   const settings = json(join(cfg, 'settings.json')), provider = settings.defaultProvider;
@@ -113,8 +118,6 @@ async function checkInstalled() {
   console.log(`Native discovery: ${discovered.join(', ')}`);
   await test('managed discoverable roster; orchestrator and model names cannot resolve as children', async () => {
     assert.deepEqual(discovered, [...roles, privateRole, ...(retained ? ['fixer'] : [])].sort());
-    assert.equal(agents.find(a => a.name === privateRole).advertise, false);
-    if (retained) assert.equal(agents.find(a => a.name === 'fixer').advertise, false);
     for (const name of ['orchestrator', 'coordinator', 'terra', 'sol', 'astra', 'deepseek']) {
       for (const agentScope of ['user', 'both']) assert.equal((await lookup(name, { agentScope })).code, 'missing_agent', `${name}/${agentScope}`);
     }
@@ -192,7 +195,7 @@ async function checkInstalled() {
     const extensions = parent.resourceLoader.getExtensions();
     assert.deepEqual(extensions.errors, []);
     assert.ok(extensions.extensions.some(e => e.resolvedPath === join(cfg, 'extensions/worker-launch.ts')), 'Launch guard not loaded');
-    await test('default parent: serialized identity, actual advertised roster and verbatim caller quotation', async () => {
+    await test('default parent: serialized identity, direct tools and verbatim caller quotation', async () => {
       assert.equal(parent.thinkingLevel, settings.defaultThinkingLevel, 'Parent SDK session must honor the configured thinking level');
       const instructions = await wire(parent, quote, [quote]);
       assert.ok(instructions.includes(fs.readFileSync(join(cfg, 'APPEND_SYSTEM.md'), 'utf8').trim()),
@@ -205,27 +208,17 @@ async function checkInstalled() {
       for (const file of ['execution.md', 'coordination.md']) {
         assert.ok(!instructions.includes(fs.readFileSync(join(promptRoot, file), 'utf8').trim()), `${file} was injected in full`);
       }
-      const catalog = instructions.match(/<advertised_subagents>([\s\S]*?)<\/advertised_subagents>/)?.[1];
-      assert.deepEqual(Array.from(catalog?.matchAll(/<name>([^<]+)<\/name>/g) ?? [], m => m[1]), roles);
+      for (const name of ['subagent', 'subagent_agents', 'subagent_status', 'subagent_reply'])
+        assert.ok(parent.getActiveToolNames().includes(name), `Missing direct tool ${name}`);
       assert.deepEqual(errors, []);
     });
-    await test('a loader-only parent can enable subagent and preflight one async rename Worker', async () => {
-      const previous = parent.getActiveToolNames();
-      try {
-        parent.setActiveToolsByName([...new Set([...previous.filter(n => n !== 'subagent'), 'subagents_enable'])]);
-        const tool = name => parent.agent.state.tools.find(t => t.name === name);
-        assert.ok(!tool('subagent'));
-        const enabled = await tool('subagents_enable').execute('enable', {});
-        assert.deepEqual(enabled.details.enabled, ['subagent']);
-        assert.ok(tool('subagent'));
-        const { flattenSubagentToolOptions } = await sub('extension/subagent-options');
-        const input = { agent: 'worker', task: 'Rename the local oldName to newName and check its references.' };
-        assert.equal(await parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName: 'subagent', toolCallId: 'rename', input }), undefined);
-        const result = await lookup('worker', flattenSubagentToolOptions(input));
-        assert.ok(result.ok, result.message);
-        assert.equal(result.contract.agent.name, 'worker');
-        assert.equal(agents.find(a => a.name === 'worker').defaultAsync, true);
-      } finally { parent.setActiveToolsByName(previous); }
+    await test('a direct parent launch preflights one async rename Worker', async () => {
+      const input = { agent: 'worker', task: 'Rename the local oldName to newName and check its references.' };
+      assert.equal(await parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName: 'subagent', toolCallId: 'rename', input }), undefined);
+      const result = await lookup('worker', launchParams(input));
+      assert.ok(result.ok, result.message);
+      assert.equal(result.contract.agent.name, 'worker');
+      assert.equal(agents.find(a => a.name === 'worker').defaultAsync, true);
     });
     await test('formal Review binds managed paths without selecting a same-named project skill', async () => {
       const shadowDir = join(cwd, '.agents/skills/agent-review'), shadow = join(shadowDir, 'SKILL.md');
@@ -233,12 +226,11 @@ async function checkInstalled() {
       fs.writeFileSync(shadow, '---\nname: agent-review\ndescription: Disposable project collision fixture.\n---\nProject fixture body.\n', { flag: 'wx' });
       const { resolveSkillsWithFallback } = await sub('agents/skills');
       assert.deepEqual(resolveSkillsWithFallback(['agent-review'], cwd, cwd).resolved.map(s => s.path), [shadow]);
-      const { flattenSubagentToolOptions } = await sub('extension/subagent-options');
       for (const [target, task] of Object.entries(reviewTasks)) {
         const input = { agent: 'oracle', task };
         assert.equal(await parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName: 'subagent', toolCallId: `review-${target}`, input }), undefined);
         assert.equal(input.task, task);
-        const result = await lookup('oracle', flattenSubagentToolOptions(input));
+        const result = await lookup('oracle', launchParams(input));
         assert.ok(result.ok, result.message);
         assert.deepEqual(result.contract.skills.resolved, []);
         contracts.set(target, result.contract);
@@ -250,28 +242,28 @@ async function checkInstalled() {
       assert.ok(body.includes('agent-review/references/review.md') && fs.readFileSync(join(reviewRoot, 'references/review.md'), 'utf8').includes('\nREVIEW_SUBMISSION\n'));
     });
     await test('direct async Worker keeps the native deadline or accepts a longer budget with a checkpoint', async () => {
-      const { flattenSubagentToolOptions } = await sub('extension/subagent-options');
       const { resolveSingleAgentLaunchTimeout } = await sub('runs/foreground/subagent-executor');
       const { loadConfig } = await sub('extension/config');
       const { timeoutMs: configTimeout } = loadConfig();
       const worker = agents.find(a => a.name === 'worker');
       assert.equal(worker.defaultAsync, true);
       assert.equal(worker.defaultTimeoutMs, undefined);
-      for (const [options, minutes] of [[{}, 30], [{ timeoutMs: 60 * 60_000, checkpointBeforeDeadlineMs: 5 * 60_000 }, 60]]) {
-        const input = { agent: 'worker', task: 'Run the assigned check and return the result.', async: true, options };
+      for (const [fields, minutes] of [[{}, 30], [{ timeoutMs: 60 * 60_000, options: { checkpointBeforeDeadlineMs: 5 * 60_000 } }, 60]]) {
+        const input = { agent: 'worker', task: 'Run the assigned check and return the result.', async: true, ...fields };
         assert.equal(await parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName: 'subagent', toolCallId: 'budget', input }), undefined);
-        const params = flattenSubagentToolOptions(input);
+        const params = launchParams(input);
         assert.deepEqual(resolveSingleAgentLaunchTimeout(params, params.async, configTimeout), { timeoutMs: minutes * 60_000 });
-        assert.equal(params.checkpointBeforeDeadlineMs, options.checkpointBeforeDeadlineMs);
+        assert.deepEqual(resolveSingleAgentLaunchTimeout(params, params.async, configTimeout, true), fields.timeoutMs ? { timeoutMs: fields.timeoutMs } : {});
+        assert.equal(params.checkpointBeforeDeadlineMs, fields.options?.checkpointBeforeDeadlineMs);
       }
     });
     await test('a pushed blocking ask is answered by request ID on the same child', async () => {
       const { registerNativeSupervisorClient, createNativeSupervisorChannel } = await sub('intercom/native-supervisor-channel');
       const runId = 'live-worker', owner = 'sample-parent', channelDir = join(root, 'supervisor-channel');
-      let ask, reply; const notices = [];
+      let ask; const notices = [], entries = [];
       registerNativeSupervisorClient({ registerTool: tool => { ask = tool; } },
         { channelDir, runId, agent: 'worker', childIndex: 0, orchestratorSessionId: owner });
-      const channel = createNativeSupervisorChannel({ registerTool: tool => { reply = tool; },
+      const channel = createNativeSupervisorChannel({ appendEntry: (type, data) => entries.push({ type, data }),
         sendMessage: (message, options) => { notices.push({ message, options }); } },
       { supervisorOwnerSessionId: owner, foregroundControls: new Map(), asyncJobs: new Map([[runId, { status: 'running' }]]) },
       { getChannelDirs: () => ({ dirs: [channelDir] }) });
@@ -283,11 +275,12 @@ async function checkInstalled() {
         const [{ message: { details }, options }] = notices;
         assert.equal(options.triggerTurn, true); assert.equal(details.runId, runId); assert.equal(details.expectsReply, true);
         assert.equal(typeof details.requestId, 'string'); assert.ok(details.requestId); assert.notEqual(details.requestId, runId);
-        assert.equal(reply.name, 'subagent_supervisor');
-        const answer = { action: 'reply', message: 'Use the supplied fixture.' };
-        await assert.rejects(reply.execute('wrong-id', { ...answer, replyTo: runId }), /No pending supervisor request/);
-        const receipt = await reply.execute('right-id', { ...answer, replyTo: details.requestId });
+        const answer = { message: 'Use the supplied fixture.' };
+        const reply = replyTo => channel.runParentAction(fronts.get('subagent_reply').call({ ...answer, replyTo }));
+        await assert.rejects(reply(runId), /No pending supervisor request/);
+        const receipt = await reply(details.requestId);
         assert.equal(receipt.details.runId, runId);
+        assert.ok(entries.some(e => e.type === 'subagent_supervisor_reply' && e.data.runId === runId && e.data.requestId === details.requestId));
         const result = await waiting;
         assert.equal(result.details.requestId, details.requestId); assert.ok(result.content[0].text.includes(answer.message));
       } finally { stop.abort(); await Promise.allSettled([waiting]); channel.dispose(); }
@@ -330,12 +323,11 @@ async function checkInstalled() {
       } finally { notifier.dispose(); }
     });
     await test('direct tool-call guard: fresh assignments bound, legacy direct/child slot blocked, retained-ID management untouched', async () => {
-      const { flattenSubagentToolOptions } = await sub('extension/subagent-options');
       const dispatch = (input, toolName = 'subagent') => parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName, toolCallId: 'sample', input });
       for (const role of roles) {
         const input = { agent: role, task: quote };
         assert.equal(await dispatch(input), undefined);
-        const flat = flattenSubagentToolOptions(input);
+        const flat = launchParams(input);
         assert.deepEqual(flat, { agent: role, task: quote, agentScope: 'user', context: 'fresh', agentContract: { version: 1 } });
         const result = await lookup(role, flat);
         assert.ok(result.ok, result.message); assert.equal(result.contract.agent.filePath, join(cfg, 'agents', `${role}.md`));
@@ -344,8 +336,8 @@ async function checkInstalled() {
         contracts.set(role, result.contract);
       }
       for (const tool of ['subagent', 'subagent_launch']) assert.equal((await dispatch({ agent: 'fixer', task: quote }, tool))?.block, true, tool);
-      const resume = { action: 'resume', id: 'synthetic-retained-id', message: quote };
-      const before = structuredClone(resume); assert.equal(await dispatch(resume), undefined); assert.deepEqual(resume, before);
+      const resume = { id: 'synthetic-retained-id', message: quote };
+      const before = structuredClone(resume); assert.equal(await dispatch(resume, 'subagent_resume'), undefined); assert.deepEqual(resume, before);
     });
     await test('private async RPC resolves the user profile and supplies only the bound packet to the runner', async () => {
       const manager = parent.sessionManager;
@@ -394,10 +386,11 @@ async function checkInstalled() {
       const { id } = privateLaunch;
       const dispatch = (input, toolName = 'subagent') => parent.extensionRunner.emitToolCall({ type: 'tool_call', toolName, toolCallId: 'private-guard', input });
       for (const name of ['subagent', 'subagent_launch']) assert.equal((await dispatch({ agent: privateRole, task: quote }, name))?.block, true, name);
-      for (const mode of ['steer', 'follow_up']) assert.equal((await dispatch({ action: 'steer', id, options: { mode }, message: quote }))?.block, true, mode);
-      assert.equal((await dispatch({ action: 'resume', id, message: quote }))?.block, true, 'resume');
+      for (const mode of ['steer', 'follow_up']) assert.equal((await dispatch({ id, mode, message: quote }, 'subagent_steer'))?.block, true, mode);
+      assert.equal((await dispatch({ id, message: quote }, 'subagent_resume'))?.block, true, 'resume');
+      assert.equal((await dispatch({ ids: [id] }, 'subagent_stop'))?.block, true, 'stop');
       assert.equal((await dispatch({ resume: id, task: quote }, 'subagent_launch'))?.block, true, 'workflow resume');
-      assert.equal(await dispatch({ action: 'status', id }), undefined, 'read-only status is not steering');
+      assert.equal(await dispatch({ id }, 'subagent_status'), undefined, 'read-only status is not steering');
     });
   } finally {
     await parent.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); parent.dispose();
@@ -573,7 +566,7 @@ async function checkInstalled() {
     } else {
       assert.ok(legacy.ok, legacy.message); assert.equal(legacy.contract.agent.filePath, join(cfg, 'agents/fixer.md'));
       assert.ok(!legacy.contract.skills.requested.includes('agent-review'), 'Retained execution role must not preload Review');
-      console.log('Retained definition is hidden, NOT retired: fresh native lookup still accepts fixer.');
+      console.log('Retained definition is launch-guarded, NOT retired: fresh native lookup still accepts fixer.');
     }
   });
   await test('control only: with exactly the three current user files, fresh lookup cannot substitute another or a bundled role', async () => {
