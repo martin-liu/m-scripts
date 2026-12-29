@@ -172,8 +172,9 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     const p = await project(t, { api: [progress, api, done], docs: [docs, finish("docs"), done] });
     const c = claude(p.cwd, "s-delivery");
     const tools = (await c.rpc("tools/list", {})).tools.map(tool => tool.name);
-    assert.deepEqual(tools, ["stream_project", "stream_status", "stream_send", "stream_result", "stream_decide"]);
-    assert.match((await c.rpc("initialize", { protocolVersion: "2025-06-18" })).instructions, /Stream PM rules/);
+    assert.deepEqual(tools, ["stream_project", "stream", "stream_status", "stream_send", "stream_result", "stream_decide"]);
+    const { instructions } = await c.rpc("initialize", { protocolVersion: "2025-06-18" });
+    assert.match(instructions, /Stream PM rules/); assert.ok(instructions.length < 4096, "Claude Code cuts longer server instructions");
     assert.match(await c.start("Ship the API.\nPublish the docs."), /Original request.*Ship the API\.\\nPublish the docs\./);
     assert.match((await c.hook("gate").ended).out, /Nothing is dispatched/);
     assert.match(await c.send("api"), /api · received/);
@@ -210,6 +211,28 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     assert.match(await c.ok("stream_status"), /Project: delivered/);
     assert.equal((await c.waiter().ended).code, 0);
     assert.deepEqual([p.teams.api.calls, p.teams.docs.calls], [3, 3], "no work was repeated");
+    await c.exit();
+  });
+
+  await t.test("streams open in Zellij with the user's words; without one, or with an unknown session, nothing is queued", async t => {
+    const p = await project(t, {}), c = claude(p.cwd, "s-open"), index = () => readFileSync(join(p.cwd, ".tmp/streams/index.md"), "utf8");
+    const open = { action: "open", title: "Login", ask: "Make login fast.", deliverable: "A faster login" };
+    await c.refused("stream", open, /not the PM/);
+    await c.start("Improve the app.");
+    await c.refused("stream", { ...open, ask: "" }, /user's words/);
+    await c.refused("stream", { ...open, session: "019f0000-0000-7000-8000-000000000000" }, /No saved sessions/);
+    assert.equal(p.store.projectStatus(p.group).status, "no project");
+    assert.match(await c.ok("stream", open), /W1 opened: Login\. File: .*W1-login\.md\nYou said: Make login fast\./);
+    assert.match(readFileSync(p.store.stream(p.group, "W1").file, "utf8"), /> Make login fast\./);
+    assert.match((await c.hook("gate").ended).out, /W1 is still open/);
+    const work = { stream: "W1", action: { type: "send", prompt: "Own W1.", contract: contract("login") } };
+    await c.refused("stream_send", work, /Cannot open a session for W1/); // The fixture has no Zellij.
+    assert.equal(p.store.detail(p.group, 1), undefined, "nothing was queued");
+    await c.refused("stream_project", { action: "close", reason: "delivered" }, /open streams W1/);
+    assert.match(await c.ok("stream", { action: "open", title: "Docs", ask: "Fix docs.", deliverable: "Docs", name: "h1" }), /H1 opened/);
+    await c.ok("stream", { action: "drop", name: "H1", reason: "Not needed" }); assert.match(index(), /\[H1\].* dropped \| Not needed/);
+    assert.match(await c.ok("stream", { action: "close" }), /No finished session is open/);
+    await c.ok("stream_project", { action: "pause" }); await c.refused("stream", { ...open, title: "More" }, /awaiting user|suspended/);
     await c.exit();
   });
 

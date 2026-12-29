@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -123,6 +124,47 @@ try {
   await wait('second result accepted', () => lines(first).filter(e => e.customType === 'streams:dispatch').length === 2 && panes().length === 1, Boolean, 25000);
   assert.deepEqual(listFocus(), [pm]);
   console.log('PASS: a later request reopened the finished stream with its context, then closed it again');
+
+  // The Claude Code PM: its real plugin server and hooks, with this test in place of the model.
+  const project = join(root, 'claude'), plugin = join(repo, 'shell/config/claude-plugins/stream-pm'); mkdirSync(project);
+  run('pi', ['-p', 'earlier work']); // Saved in `work`, outside this project.
+  const sessions = join(agent, 'sessions'), saved = readdirSync(sessions).flatMap(d => readdirSync(join(sessions, d)).map(f => join(sessions, d, f)))
+    .find(f => /"text":"earlier work"/.test(readFileSync(f, 'utf8')) && !status().some(s => s.session === f));
+  const old = JSON.parse(readFileSync(saved, 'utf8').split('\n', 1)[0]).id;
+  const inside = { ...env, ZELLIJ_SESSION_NAME: session, CLAUDE_PID: String(process.pid), STREAM_PM_SETTLE_MS: '300' };
+  const server = spawn(process.execPath, [join(plugin, 'server.ts')], { env: inside, cwd: project, stdio: ['pipe', 'pipe', 'inherit'] });
+  const replies = new Map(); let sent = 0;
+  createInterface({ input: server.stdout }).on('line', l => { const m = JSON.parse(l); replies.get(m.id)(m.result); });
+  const call = async (name, args) => {
+    const r = await new Promise(resolve => { replies.set(++sent, resolve); server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: sent, method: 'tools/call', params: { name, arguments: args } })}\n`); });
+    assert.ok(!r.isError, `${name}: ${r.content[0].text}`); return r.content[0].text;
+  };
+  const hook = (mode, input = {}) => new Promise(resolve => {
+    const child = spawn(process.execPath, [join(plugin, 'hook.ts'), mode], { env: inside, cwd: project }); let err = '';
+    child.stderr.on('data', d => { err += d; }); child.stdin.end(JSON.stringify({ session_id: 'smoke', cwd: project, ...input }));
+    const stop = setTimeout(() => child.kill(), 20000); child.once('exit', code => { clearTimeout(stop); resolve({ code, err }); });
+  });
+  await hook('capture', { command_name: 'stream-pm:start', command_args: 'Compare two ideas.', prompt_id: '1' });
+  await call('stream_project', { action: 'start' });
+  const open = (title, more) => call('stream', { action: 'open', title, ask: `${title}, please.`, deliverable: 'A result', ...more });
+  await open('New idea'); assert.match(await open('Earlier idea', { session: old }), new RegExp(`Folder: ${work}\\n\\nContinues session ${old}`));
+  const accept = ['proof'];
+  for (const n of ['W1', 'W2']) assert.match(await call('stream_send', { stream: n, action: { type: 'send', prompt: 'Try it.', contract: { goal: 'Compare', deliverable: 'A result', scope: n, accept } } }), /received/);
+  const group = () => JSON.parse(run(process.execPath, [join(repo, 'bin/pi-stream-status.mjs'), '--json'])).find(g => g.project === project).streams;
+  assert.equal(group().find(s => s.stream === 'W2').session, saved); assert.deepEqual(listFocus(), [pm]);
+  const accepted = new Set();
+  while (accepted.size < 2) {
+    const { code, err } = await hook('wait'); assert.equal(code, 2, `not woken: ${err}`);
+    for (const [, n, id] of err.matchAll(/^(W\d) #\d+: result (\d+) ready/gm)) {
+      await call('stream_result', { stream: n, result: Number(id) });
+      await call('stream_decide', { result: Number(id), action: 'accept', basis: 'Read the proof', conclusion: `${n} works.` }); accepted.add(n);
+    }
+  }
+  assert.match(await call('stream_project', { action: 'close', reason: 'delivered' }), /delivered/);
+  assert.match(readFileSync(join(project, '.tmp/streams/index.md'), 'utf8'), /\[W1\].*W1 works\.[\s\S]*\[W2\].*W2 works\./);
+  await wait('Claude streams closed', panes, ps => ps.length === 1);
+  server.stdin.end();
+  console.log('PASS: the Claude Code PM opened a new and an earlier session, was woken, accepted both and they closed');
 } catch (error) {
   if (created) {
     for (const p of panes()) console.error(`terminal_${p.id}:\n${screen(`terminal_${p.id}`).split('\n').filter(Boolean).slice(-20).join('\n')}`);

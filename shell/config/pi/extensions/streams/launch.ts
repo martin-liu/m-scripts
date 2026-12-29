@@ -1,7 +1,7 @@
 /** The one place that opens a session for a stream: where the PM runs, in the stream's folder. */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 
+export type Exec = (command: string, args: string[], options: { timeout: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
 export type Launch = { group: string; name: string; folder: string; session?: string };
 
 /** Pi Web runs every session in its own server, so its local API is the only way to add one there. */
@@ -20,7 +20,7 @@ const inPiWeb = () => !!(globalThis as any)[Symbol.for("@agegr/pi-web/session-li
 /** A session already open in this Pi Web would not notice that it now belongs to a stream. */
 export const running = async (id: string): Promise<boolean> => inPiWeb() && (await piWeb(`/api/agent/${encodeURIComponent(id)}?systemPrompt=0`))?.running === true;
 
-export async function launch(pi: ExtensionAPI, l: Launch) {
+export async function launch(exec: Exec, l: Launch) {
   // A session that never had a conversation has no file to reopen.
   const saved = l.session && existsSync(l.session) ? l.session : undefined;
   if (inPiWeb()) {
@@ -33,15 +33,15 @@ export async function launch(pi: ExtensionAPI, l: Launch) {
   const join = JSON.stringify({ group: l.group, stream: l.name });
   const command = saved ? ["pi", "--session", saved] : ["env", `PI_STREAM_JOIN=${join}`, "pi"];
   // One at a time, so parallel handoffs share the tab instead of each creating one.
-  const next = queue.then(() => openPane(pi, l.folder, command));
+  const next = queue.then(() => openPane(exec, l.folder, command));
   queue = next.catch(() => {});
   return next;
 }
 
 let queue: Promise<unknown> = Promise.resolve();
 /** One background tab holds every stream, stacked. It never takes focus and disappears with its last pane. */
-async function openPane(pi: ExtensionAPI, folder: string, command: string[]) {
-  const zellij = (...args: string[]) => pi.exec("zellij", ["action", ...args], { timeout: 5000 });
+async function openPane(exec: Exec, folder: string, command: string[]) {
+  const zellij = (...args: string[]) => exec("zellij", ["action", ...args], { timeout: 5000 });
   const open = ["--no-focus", "--close-on-exit", "--cwd", folder];
   const tabs = await zellij("list-tabs", "--json");
   if (tabs.code !== 0) throw Error(tabs.stderr || "Zellij could not list its tabs.");

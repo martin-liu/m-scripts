@@ -92,10 +92,11 @@ earlier Pi session, close it and give the PM its session ID; a new stream contin
 conversation. After an upgrade, `/reload` every Pi session or restart Pi Web. Old tracks are not
 migrated.
 
-Claude Code can be the PM instead (experimental, Node 26). Run
-`claude --plugin-dir shell/config/claude-plugins/stream-pm` in your project (use the full path),
-start with `/stream-pm:start <goal>`, then join sessions from Pi with `/streams join api`; they do not
-open by themselves. Esc stops automatic wakes until `/stream-pm:resume`; `/stream-pm:stop` pauses.
+Claude Code can be the PM instead (experimental, Node 26). In Zellij, run `claude --plugin-dir
+shell/config/claude-plugins/stream-pm` in your project (use the full path) and start with
+`/stream-pm:start <goal>`. It opens, reopens and closes Pi stream sessions the same way, but does
+not ask first unless Claude Code asks to allow the tool. Outside Zellij, join sessions by hand. Esc
+stops automatic wakes until `/stream-pm:resume`; `/stream-pm:stop` pauses.
 
 Type `/xdev <request>` in an idle Pi TUI to start or resume an objective. Pi keeps its contract
 and tracker under `.tmp/xdev/` at the Git worktree root, or in the current directory outside Git.
