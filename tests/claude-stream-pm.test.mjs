@@ -151,6 +151,7 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     return { host, rpc, call, ok, refused, hook, command, waiter: () => hook("wait"),
       async start(goal) { await command("start", goal); return ok("stream_project", { action: "start" }); },
       async resume() { await command("resume"); return ok("stream_project", { action: "resume" }); },
+      async say(prompt) { return (await hook("prompt", { prompt, prompt_id: `${session}-said-${++ids}` }).ended).out; },
       async send(stream, deliverable = stream) { return ok("stream_send", { stream, action: { type: "send", prompt: `Own ${stream}.`, contract: contract(deliverable) } }); },
       async accept(stream, conclusion) {
         const text = await ok("stream_result", { stream }), id = Number(/ result (\d+) /.exec(text)[1]);
@@ -269,7 +270,7 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     await c.refused("stream_status", {}, /not the PM/);
     // A reconnect keeps the old claim until the user resumes; a new process has to say the project is paused.
     assert.match(JSON.parse((await c.hook("context", { source: "resume" }).ended).out).hookSpecificOutput.additionalContext,
-      kind === "reconnect" ? /Ship the API\.[\s\S]*Project: active/ : /Ship the API\.[\s\S]*\/stream-pm:resume/);
+      kind === "reconnect" ? /Ship the API\.[\s\S]*Project: active/ : /Ship the API\.[\s\S]*next message resumes it/);
     assert.match(await c.resume(), /api #\d+ result \d+: received, undecided/);
     const context = JSON.parse((await c.hook("context", { source: "compact" }).ended).out).hookSpecificOutput.additionalContext;
     assert.match(context, /Open streams: api[\s\S]*api #\d+ result \d+/);
@@ -280,7 +281,7 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     await c.exit();
   });
 
-  await t.test("Esc stops automatic wakes until the user resumes", async t => {
+  await t.test("Esc and a PM pause last until the user's next message; an explicit stop lasts until resume", async t => {
     const api = gate();
     const p = await project(t, { api: [api, done] });
     const c = claude(p.cwd, "s-esc");
@@ -295,11 +296,44 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     assert.equal((await c.waiter().ended).code, 0);
     assert.equal((await c.hook("gate").ended).out, "");
     assert.match(await c.ok("stream_status"), /wakes are off/);
-    await c.resume();
+    for (const wake of ["<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>", "<system-reminder>x</system-reminder>",
+      "Another Claude session sent a message:\n<agent-message>x</agent-message>"]) assert.equal(await c.say(wake), "", "a wake is not the user");
+    assert.match(await c.ok("stream_status"), /wakes are off/);
+    assert.match(await c.say("What did you find?"), /resumes the paused project/);
+    assert.doesNotMatch(await c.ok("stream_status"), /wakes are off|awaiting user/);
     await woken(c.waiter(), /api #\d+: result/);
-    await c.ok("stream_project", { action: "pause" });
+    assert.equal(await c.say("Thanks."), "", "an active project needs nothing");
+    await c.ok("stream_project", { action: "pause" }); // The PM waits for the user's decision.
     assert.equal((await c.waiter().ended).code, 0);
+    assert.match(await c.say("Use the second option."), /resumes the paused project/);
+    assert.match(await c.ok("stream_status"), /Project: in progress/);
+    await c.command("stop");
+    assert.equal(await c.say("/stream-pm:stop"), ""); assert.equal(await c.say("How is it going?"), "", "only resume lifts a stop");
+    assert.match(await c.ok("stream_status"), /wakes are off/);
+    await c.resume();
+    await c.accept("api", "API shipped.");
     await c.exit();
+  });
+
+  await t.test("after a restart the next message resumes, but never takes the repository back from a newer PM", async t => {
+    const api = gate();
+    const p = await project(t, { api: [api, done] });
+    let c = claude(p.cwd, "s-back");
+    await c.start("Ship the API.");
+    await c.send("api");
+    await c.exit();
+    c = claude(p.cwd, "s-back");
+    assert.match(await c.say("Where are we?"), /resumes the paused project/);
+    assert.match(await c.ok("stream_status"), /Project: in progress[\s\S]*api/);
+    await c.ok("stream_project", { action: "close", reason: "stopped" });
+    await c.exit();
+    const newer = claude(p.cwd, "s-newer");
+    await newer.start("Ship the docs.");
+    c = claude(p.cwd, "s-back");
+    assert.equal(await c.say("And now?"), "");
+    await c.refused("stream_status", {}, /not the PM/);
+    assert.match(await newer.ok("stream_status"), /Ship the docs\./);
+    await c.exit(); await newer.exit();
   });
 
   await t.test("a stream offline after a restart blocks neither resume nor close", async t => {

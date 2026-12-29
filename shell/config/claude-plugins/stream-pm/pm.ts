@@ -9,6 +9,7 @@ export type Request = { command: "start" | "resume" | "stop"; args: string; id: 
 /** Written only by the MCP server. `goal` is the verbatim start command of the open project. */
 export type Saved = { owner: Owner; pid: number; cwd: string; goal?: { text: string; request: string } };
 
+export const address = (session: string) => `claude-code:${session}`;
 export const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 export function alive(pid: number) {
   try { process.kill(pid, 0); return true; }

@@ -9,7 +9,7 @@ import { launch, type Exec } from "../../pi/extensions/streams/launch.ts";
 import { describePlan, endStream, fields, planStream, ready, rules, type Fields } from "../../pi/extensions/streams/open.ts";
 import { bounded, defaultStreamRoot, openStore, OVERDUE, type Owner, type Store } from "../../pi/extensions/streams/store.ts";
 import { describe, describeProject, streamName } from "../../pi/extensions/streams/ui.ts";
-import { alive, ledger, paused, project, read, sha, write, type Request, type Saved } from "./pm.ts";
+import { address, alive, ledger, paused, project, read, sha, write, type Request, type Saved } from "./pm.ts";
 
 const START_WAIT = 2200;
 const CLOSED = ["no project", "delivered", "failed", "stopped", "replaced", "disabled", "closed"];
@@ -18,8 +18,7 @@ const store = () => db ??= openStore(defaultStreamRoot());
 
 // Hooks record the session for this Claude process; it changes on /clear while this server lives on.
 const sessionId = () => read<string>(`pid-${process.ppid}`, "session") ?? process.env.CLAUDE_CODE_SESSION_ID ?? "";
-const address = (session: string) => `claude-code:${session}`;
-const wakesOff = "Automatic wakes are off (Esc or stop). Tell the user that only /stream-pm:resume turns them back on.";
+const wakesOff = "Automatic wakes are off (Esc or pause). The user's next message turns them back on; after /stream-pm:stop only /stream-pm:resume does.";
 
 /** Suspend before releasing: a suspended project survives any later registration of this session. */
 function retire(owner: Owner) {
@@ -54,11 +53,18 @@ function current() {
     throw Error("This session is not the PM. Ask the user to run /stream-pm:start <goal> or /stream-pm:resume.");
   return { saved: held, session, o: held.owner };
 }
+/** Carry out the resume that the user's command or message asked for. */
+function revive() {
+  const session = sessionId(), asked = session ? read<Request>(session, "request") : undefined;
+  if (asked?.command !== "resume" || !read<Saved>(session, "owner")?.goal || store().lookup(address(session))?.stream !== "pm") return;
+  const saved = attach(session, asked.cwd), g = project(store(), saved);
+  if (g?.status === "suspended" && g.coordination !== asked.id) store().resume(saved.owner, g, asked.id);
+}
 /** Returns the live project, or undefined before the first dispatch. */
 function writable(saved: Saved) {
   if (!saved.goal) throw Error("No open project. Ask the user to run /stream-pm:start <goal>.");
   const g = project(store(), saved);
-  if (g && g.status !== "active") throw Error(`Project is ${g.status}. Ask the user to run /stream-pm:resume.`);
+  if (g && g.status !== "active") throw Error(`Project is ${g.status}. The user's next message resumes it, or /stream-pm:resume after a stop.`);
   return g;
 }
 
@@ -112,7 +118,7 @@ async function lifecycle({ action, reason }: { action: string; reason?: string }
   if (action === "pause") {
     if (g?.status === "active") store().suspend(o, g);
     write(session, "paused", true);
-    return "Project paused. Assigned stream work may continue. /stream-pm:resume continues it.";
+    return "Project paused. Assigned stream work may continue. The user's next message resumes it; ask them what you need, nothing else.";
   }
   if (action !== "close" || !["delivered", "failed", "stopped"].includes(reason ?? "")) throw Error("close needs reason delivered, failed or stopped.");
   const l = ledger(store(), saved);
@@ -256,6 +262,7 @@ async function handle(method: string, params: any) {
   if (method === "tools/call") {
     try {
       if (!Object.hasOwn(tools, params.name)) throw Error("Unknown tool.");
+      revive();
       return { content: [{ type: "text", text: await tools[params.name].run(params.arguments ?? {}) }] };
     } catch (e) { return { content: [{ type: "text", text: (e as Error).message }], isError: true }; }
   }

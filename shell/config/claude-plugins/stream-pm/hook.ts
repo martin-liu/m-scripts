@@ -2,7 +2,7 @@
 /** Claude Code hooks for the Stream PM. A session without a PM project exits before touching the mailbox. */
 import { setTimeout as delay } from "node:timers/promises";
 import { bounded, defaultStreamRoot, openStore, type Store } from "../../pi/extensions/streams/store.ts";
-import { alive, attention, ledger, paused, read, sha, write, type Saved } from "./pm.ts";
+import { address, alive, attention, ledger, paused, project, read, sha, write, type Request, type Saved } from "./pm.ts";
 
 const SETTLE = Number(process.env.STREAM_PM_SETTLE_MS ?? 5000), POLL = Math.min(1000, SETTLE || 100);
 const mode = process.argv[2];
@@ -23,6 +23,21 @@ function capture() {
   write(session, "paused", command === "stop");
 }
 
+/** Claude Code also submits wakes, task notifications and other agents' messages as prompts. Those are not the user. */
+const notTheUser = /^\s*(\/stream-pm:|<(task-notification|system-reminder|agent-message|cross-session-message)\b|Another Claude session sent a message)/;
+/** An ordinary message from the user resumes a project that Esc, a PM pause or a restart interrupted. An explicit stop stays. */
+function prompt() {
+  const s = saved(), last = read<Request>(session, "request"), id = `claude:${session}:${input.prompt_id}`;
+  if (!s?.goal || last?.command === "stop" || last?.id === id || notTheUser.test(String(input.prompt))) return;
+  if (!paused(session) && s.pid === claude && store().member(s.owner) && project(store(), s)?.status !== "suspended") return;
+  if (store().lookup(address(session))?.stream !== "pm") return; // Another PM has taken this repository over.
+  write(`pid-${claude}`, "session", session);
+  write(session, "request", { command: "resume", args: "", id, cwd: s.cwd });
+  write(session, "paused", false);
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit",
+    additionalContext: "[Stream PM] The user's message resumes the paused project. Call stream_status first, handle what arrived, then answer the message." } }));
+}
+
 function context() {
   write(`pid-${claude}`, "session", session);
   const s = saved();
@@ -33,7 +48,7 @@ function context() {
     body += `\nProject: ${l.goal?.status ?? "not dispatched"}. Open streams: ${l.open.join(", ") || "none"}.` +
       l.pending.map(t => `\n${t.stream} #${t.dispatch}${t.result ? ` result ${t.result}` : ""}: ${t.disposition ?? "undecided"}`).join("") +
       `\nCheck stream_status before acting. Do not redispatch.`;
-  } else body += "\nThis project is paused. Only the user can continue it with /stream-pm:resume.";
+  } else body += "\nThis project is paused. The user's next message resumes it.";
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: bounded(`[Stream PM project]\n${body}`, 8192) } }));
 }
 
@@ -95,6 +110,7 @@ function announced(): { generation?: string; keys?: string[] } {
 
 if (session) {
   if (mode === "capture") capture();
+  else if (mode === "prompt") prompt();
   else if (mode === "interrupt") { if (saved()) write(session, "paused", true); }
   else if (mode === "context") context();
   else if (mode === "gate") gate();

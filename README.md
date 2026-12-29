@@ -96,7 +96,7 @@ Claude Code can be the PM instead (experimental, Node 26). In Zellij, run `claud
 shell/config/claude-plugins/stream-pm` in your project (use the full path) and start with
 `/stream-pm:start <goal>`. It opens, reopens and closes Pi stream sessions the same way, but does
 not ask first unless Claude Code asks to allow the tool. Outside Zellij, join sessions by hand. Esc
-stops automatic wakes until `/stream-pm:resume`; `/stream-pm:stop` pauses.
+pauses until your next message; `/stream-pm:stop` pauses until `/stream-pm:resume`.
 
 Type `/xdev <request>` in an idle Pi TUI to start or resume an objective. Pi keeps its contract
 and tracker under `.tmp/xdev/` at the Git worktree root, or in the current directory outside Git.
