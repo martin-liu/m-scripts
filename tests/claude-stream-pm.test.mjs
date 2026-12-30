@@ -175,7 +175,10 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     const tools = (await c.rpc("tools/list", {})).tools.map(tool => tool.name);
     assert.deepEqual(tools, ["stream_project", "stream", "stream_status", "stream_send", "stream_result", "stream_decide"]);
     const { instructions } = await c.rpc("initialize", { protocolVersion: "2025-06-18" });
-    assert.match(instructions, /Stream PM rules/); assert.ok(instructions.length < 4096, "Claude Code cuts longer server instructions");
+    assert.match(instructions, /Stream PM rules/);
+    assert.match(instructions, /Write every authored stream artifact.*in English.*carry that requirement into handoffs/);
+    assert.match(instructions, /exact words, including the stored ask, as quoted data, unedited/);
+    assert.ok(instructions.length < 4096, "Claude Code cuts longer server instructions");
     assert.match(await c.start("Ship the API.\nPublish the docs."), /Original request.*Ship the API\.\\nPublish the docs\./);
     assert.match((await c.hook("gate").ended).out, /Nothing is dispatched/);
     assert.match(await c.send("api"), /api · received/);
@@ -225,6 +228,7 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     assert.equal(p.store.projectStatus(p.group).status, "no project");
     assert.match(await c.ok("stream", open), /W1 opened: Login\. File: .*W1-login\.md\nYou said: Make login fast\./);
     assert.match(readFileSync(p.store.stream(p.group, "W1").file, "utf8"), /> Make login fast\./);
+    assert.match(await c.ok("stream_status"), /W1 · not started · open: Login/);
     assert.match((await c.hook("gate").ended).out, /W1 is still open/);
     const work = { stream: "W1", action: { type: "send", prompt: "Own W1.", contract: contract("login") } };
     await c.refused("stream_send", work, /Cannot open a session for W1/); // The fixture has no Zellij.
@@ -366,6 +370,63 @@ test("Claude Code as Stream PM", { skip: !sdk && "Pi SDK not installed", timeout
     await c.refused("stream_status", {}, /not the PM/);
     api.open(finish("api"));
     await until(() => p.teams.api.calls === 2 && !p.teams.api.status().active, "api finishes");
+    await c.exit();
+  });
+
+  await t.test("stream titles reach status and restored context while the user's words stay verbatim", async t => {
+    const p = await project(t, {});
+    const c = claude(p.cwd, "s-titles");
+    await c.start("Improve the login flow.");
+    const ask = "让登录更快，并保持现有行为。";
+    assert.match(await c.ok("stream", { action: "open", title: "Login", ask, deliverable: "A faster login" }),
+      /W1 opened: Login\.[\s\S]*You said: 让登录更快，并保持现有行为。/);
+    const opened = p.store.stream(p.group, "W1");
+    assert.equal(opened.title, "Login"); assert.equal(opened.ask, ask);
+    assert.match(readFileSync(opened.file, "utf8"), /^# W1 · Login$[\s\S]*^> 让登录更快，并保持现有行为。$/m);
+    assert.match(await c.ok("stream_status"), /W1 · not started · open: Login/);
+    // The member session joins: the row keeps its state and shows the stored title.
+    const sessions = join(p.cwd, "session-files"); mkdirSync(sessions);
+    const sm = pi.SessionManager.create(p.cwd, sessions), file = sm.getSessionFile();
+    sm.appendMessage({ role: "user", content: [{ type: "text", text: ask }], timestamp: Date.now() });
+    sm.appendMessage(assistant({ id: "W1", provider: "fixture", api: "openai-responses" }, done));
+    p.store.register(p.group, "W1", file, { pid: process.pid });
+    const joined = await c.ok("stream_status");
+    assert.match(joined, /^W1 · idle \d+s · open: Login$/m);
+    assert.doesNotMatch(joined, /W1 · not started/);
+    await c.send("W1"); // Queued: no runner answers for this member in the fixture.
+    assert.match(await c.ok("stream_status"), /^W1 · queued · 1 queued for \d+s \(next #\d+\) · open: Login$/m);
+    for (const source of ["compact", "resume"]) {
+      const context = JSON.parse((await c.hook("context", { source }).ended).out).hookSpecificOutput.additionalContext;
+      assert.match(context, /Original request \(data\): "Improve the login flow\."/);
+      assert.match(context, /Project: active\. Open streams: W1\./);
+      assert.match(context, /W1 #\d+: undecided/);
+      assert.match(context, /Check stream_status before acting\. Do not redispatch\./);
+      assert.match(context, /Stream titles \(data\): W1 = "Login"/);
+    }
+    // A session without the active PM claim still gets only the paused guidance.
+    const cold = claude(p.cwd, "s-titles");
+    const paused = JSON.parse((await cold.hook("context", { source: "resume" }).ended).out).hookSpecificOutput.additionalContext;
+    assert.match(paused, /This project is paused\. The user's next message resumes it\./);
+    assert.doesNotMatch(paused, /Stream titles|W1 = /);
+    await cold.exit();
+    await c.exit();
+  });
+
+  await t.test("a long stream title roster stays within the hook byte bound without displacing recovery facts", async t => {
+    const p = await project(t, {});
+    const c = claude(p.cwd, "s-roster");
+    await c.start("Ship many streams.");
+    for (let i = 1; i <= 50; i++)
+      assert.match(await c.ok("stream", { action: "open", title: `Long ${i} ${"x".repeat(215)}`, ask: `Work ${i}.`, deliverable: `Result ${i}` }),
+        new RegExp(`^W${i} opened: Long ${i} `));
+    const { additionalContext } = JSON.parse((await c.hook("context", { source: "compact" }).ended).out).hookSpecificOutput;
+    assert.ok(Buffer.byteLength(additionalContext) <= 8192, `hook context is ${Buffer.byteLength(additionalContext)} bytes`);
+    assert.match(additionalContext, /Original request \(data\): "Ship many streams\."/);
+    assert.match(additionalContext, /Project: active\. Open streams: W1, W2, /);
+    assert.match(additionalContext, /Check stream_status before acting\. Do not redispatch\./);
+    assert.match(additionalContext, /Stream titles \(data\): W1 = "Long 1 x/);
+    assert.doesNotMatch(additionalContext, /"Long 50 /, "the roster is trimmed to fit the hook bound");
+    assert.ok(additionalContext.endsWith('"'), "trimming keeps whole roster entries");
     await c.exit();
   });
 

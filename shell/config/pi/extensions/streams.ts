@@ -19,7 +19,7 @@ import { bounded, defaultStreamRoot, MAX_BYTES, openReadOnlyStore, openStore, OV
 import { PM, streamLabel, streamRole, CHAT, DISPATCH, UPDATES, streamStarts, streamContinuations, streamHolds, streamRequests, streamRoles, streamHandbacks, streamSettles, streamWaits } from "./streams/role.ts";
 import { launch, type running } from "./streams/launch.ts";
 import { describePlan, endStream, fields, planStream, ready, rules, type Fields } from "./streams/open.ts";
-import { canonicalStream, describe, priority, streamName, streamsMenu, type StreamMenu } from "./streams/ui.ts";
+import { canonicalStream, describe, describeStreams, priority, streamName, streamsMenu, type StreamMenu } from "./streams/ui.ts";
 
 type Options = { root?: string; debounceMs?: number; scanMs?: number; quietMs?: number; batchMs?: number; confirmMs?: number; startMs?: number; retireMs?: number; transient?: (message: any) => boolean;
   launch?: typeof launch; running?: typeof running };
@@ -678,9 +678,7 @@ export function registerStreams(pi: ExtensionAPI, options: Options = {}) {
           const row = stream ? store.statusOf(o.group, stream) : undefined;
           if (stream && !row) throw Error(store.stream(o.group, stream) ? `${stream} has no session yet. stream_send opens it.` : "Unknown stream.");
           const rows = row ? [row] : store.status(o.group).sort((a,b) => priority(a) - priority(b));
-          const streams = store.streams(o.group).filter(s => !stream || s.name === stream), title = new Map(streams.map(s => [s.name, s]));
-          const lines = rows.map(r => `${describe(r)}${title.get(r.stream)?.status === "new" || r.stream === PM ? "" : ` · ${title.get(r.stream)?.status}: ${title.get(r.stream)?.title}`}`);
-          if (!stream) lines.push(...streams.filter(s => s.status === "open" && !rows.some(r => r.stream === s.name)).map(s => `${s.name} · not started · open: ${s.title}`));
+          const lines = describeStreams(rows, store.streams(o.group).filter(s => !stream || s.name === stream));
           return snapshot(lines.join("\n"), rows.map(r => [r.stream, r.live, r.state, r.heartbeatAgeMs > OVERDUE,
             r.active, r.queued, r.pending, r.claimed, r.unconfirmed, r.unknown, r.latest?.id, r.latest?.previous,
             r.unread, r.firstUnread, r.stalled, r.wait, r.due, r.item]),

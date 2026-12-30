@@ -38,6 +38,7 @@ This is m-scripts, a personal CLI tools and shell scripts collection by Martin L
 - The README.md file must explain the purpose of the repository
 - The README.md file must be free of typos, grammar mistakes, and broken English
 - The README.md file must be as short as possible and must not duplicate code documentation
+- Write every file in English (code, comments, docs, plans, records, handoffs and commit messages), even when the conversation is in Chinese; reply to the user in their language; keep the user's exact words as quoted data; do not translate existing files unasked
 
 ### Rust Code
 

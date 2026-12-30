@@ -2537,6 +2537,10 @@ test("installed Pi: stream lifecycle", native, async t => {
     assert.equal(again.calls.length, 5, "restarting alone spends no turn"); assert.equal(pm.project().status, "paused");
     await again.say("Continue."); await until(() => pm.project().status === "delivered", "resumed project delivered");
     okay(again, "look", "restart", "restart-3", "accept-W1", "accept-W3"); assert.match(textOf(toolResult(again, "look").content), /W1 · offline/);
+    const looked = textOf(toolResult(again, "look").content);
+    assert.match(looked, /^W1 · offline[^\n]* · open: Title a$/m);
+    assert.match(looked, /^W3 · offline[^\n]* · open: Title c$/m);
+    assert.doesNotMatch(looked, /not started/, "a stream with a session row is not repeated as unstarted");
     assert.deepEqual(again.launches.slice(3).map(l => [l.name, l.session]), [["W1", W1.file], ["W3", W3.file]], "only the unfinished streams reopen");
     assert.equal(peers.W1.file, W1.file); assert.notEqual(peers.W3.file, W3.file);
     assert.deepEqual([peers.W1.calls.length, peers.W3.calls.length], [4, 3]);

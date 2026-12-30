@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { projectRoot } from "../session-supervisor/xdev-intake.ts";
 import { messageText, readDeclaredMarker } from "../session-supervisor/marker.ts";
 import { PM, streamLabel } from "./role.ts";
-import { bounded, memberState, OVERDUE, type Owner, type Store, type StatusRow } from "./store.ts";
+import { bounded, memberState, OVERDUE, type Owner, type Store, type StatusRow, type Stream } from "./store.ts";
 
 /** W3 and w3 are the same stream. Other names are lower case. */
 export function canonicalStream(input: string): string {
@@ -56,6 +56,15 @@ export function describeState(r: StatusRow) {
 
 export function describe(r: StatusRow) {
   return `${streamLabel(r.stream)} · ${describeState(r)}`;
+}
+
+/** Status lines with titles, so a PM can tell streams apart after a restart or compaction. */
+export function describeStreams(rows: StatusRow[], streams: Stream[]) {
+  const known = new Map(streams.map(s => [s.name, s]));
+  return [...rows.map(r => {
+    const s = r.stream === PM ? undefined : known.get(r.stream);
+    return s && s.status !== "new" ? `${describe(r)} · ${s.status}: ${s.title}` : describe(r);
+  }), ...streams.filter(s => s.status === "open" && !rows.some(r => r.stream === s.name)).map(s => `${s.name} · not started · open: ${s.title}`)];
 }
 
 export function priority(r: StatusRow) {

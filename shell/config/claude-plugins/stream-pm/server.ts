@@ -8,7 +8,7 @@ import { contractSchema, decision, decisionFields, delivery, obligations, shared
 import { launch, type Exec } from "../../pi/extensions/streams/launch.ts";
 import { describePlan, endStream, fields, planStream, ready, rules, type Fields } from "../../pi/extensions/streams/open.ts";
 import { bounded, defaultStreamRoot, openStore, OVERDUE, type Owner, type Store } from "../../pi/extensions/streams/store.ts";
-import { describe, describeProject, streamName } from "../../pi/extensions/streams/ui.ts";
+import { describe, describeProject, describeStreams, streamName } from "../../pi/extensions/streams/ui.ts";
 import { address, alive, ledger, paused, project, read, sha, write, type Request, type Saved } from "./pm.ts";
 
 const START_WAIT = 2200;
@@ -70,7 +70,7 @@ function writable(saved: Saved) {
 
 function summary(saved: Saved) {
   const l = ledger(store(), saved);
-  const streams = store().status(saved.owner.group).filter(r => r.stream !== "pm").map(describe);
+  const streams = describeStreams(store().status(saved.owner.group).filter(r => r.stream !== "pm"), store().streams(saved.owner.group));
   const out = [describeProject(store().projectStatus(saved.owner.group))];
   if (saved.goal && paused(sessionId())) out.push(wakesOff);
   if (saved.goal) {

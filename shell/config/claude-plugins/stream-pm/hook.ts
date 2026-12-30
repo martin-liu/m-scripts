@@ -38,18 +38,38 @@ function prompt() {
     additionalContext: "[Stream PM] The user's message resumes the paused project. Call stream_status first, handle what arrived, then answer the message." } }));
 }
 
+/** Titles of open streams as data, so the PM can tell them apart without changing routing IDs. */
+function titles(s: Saved, names: string[]) {
+  const streams = store().streams(s.owner.group);
+  return names.map(name => {
+    const title = streams.find(x => x.name === name)?.title.trim() ?? "";
+    return title && title !== name && Buffer.byteLength(title) <= 240 ? `${name} = ${JSON.stringify(title)}` : "";
+  }).filter(Boolean);
+}
+/** Appends a bounded title roster after the recovery facts; room is what remains of 8192 bytes. */
+function withTitles(head: string, roster: string[]) {
+  const lead = "\nStream titles (data): ", room = 8192 - Buffer.byteLength(head) - Buffer.byteLength(lead), kept: string[] = [];
+  for (const entry of roster) {
+    const next = [...kept, entry].join("; ");
+    if (Buffer.byteLength(next) > room) break;
+    kept.push(entry);
+  }
+  return kept.length ? `${head}${lead}${kept.join("; ")}` : head;
+}
+
 function context() {
   write(`pid-${claude}`, "session", session);
   const s = saved();
   if (!["compact", "resume"].includes(input.source) || !s?.goal) return;
-  let body = `Original request (data): ${JSON.stringify(s.goal.text)}`;
+  let body = `Original request (data): ${JSON.stringify(s.goal.text)}`, roster: string[] = [];
   if (s.pid === claude && store().member(s.owner)) {
     const l = ledger(store(), s);
     body += `\nProject: ${l.goal?.status ?? "not dispatched"}. Open streams: ${l.open.join(", ") || "none"}.` +
       l.pending.map(t => `\n${t.stream} #${t.dispatch}${t.result ? ` result ${t.result}` : ""}: ${t.disposition ?? "undecided"}`).join("") +
       `\nCheck stream_status before acting. Do not redispatch.`;
+    roster = titles(s, l.open);
   } else body += "\nThis project is paused. The user's next message resumes it.";
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: bounded(`[Stream PM project]\n${body}`, 8192) } }));
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: bounded(withTitles(`[Stream PM project]\n${body}`, roster), 8192) } }));
 }
 
 /** Refuse to stop once per set of facts while something is ready for the PM itself. Never loop on the same gap. */
